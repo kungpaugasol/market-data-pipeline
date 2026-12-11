@@ -1,0 +1,22 @@
+version: 2
+
+seeds:
+  - name: raw_daily_ohlcv
+    description: "SYNTHETIC test data for daily OHLCV market data (AAPL, MSFT, NVDA, 2024-01-02..2024-01-08) enabling offline dbt build."
+    columns:
+      - name: symbol
+        description: "Ticker symbol (synthetic)."
+        data_tests:
+          - not_null
+      - name: date
+        description: "Trading date (YYYY-MM-DD)."
+        data_tests:
+          - not_null
+      - name: close
+        description: "Closing price."
+        data_tests:
+          - not_null
+      - name: volume
+        description: "Trading volume (positive integer)."
+        data_tests:
+          - not_null
