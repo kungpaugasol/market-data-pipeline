@@ -1,0 +1,15 @@
+version: 2
+
+models:
+  - name: stg_daily_ohlcv
+    description: "Typed, standardized, and deduplicated daily OHLCV market data."
+    columns:
+      - name: symbol
+        data_tests:
+          - not_null
+      - name: trade_date
+        data_tests:
+          - not_null
+      - name: close
+        data_tests:
+          - not_null

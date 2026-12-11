@@ -1,0 +1,20 @@
+Data quality report - run example-run
+Generated: 2026-12-11T21:35:41.256695+00:00
+Warehouse: transforms/market_data_dbt/dev.duckdb
+Source mode: manual
+Gate: PASS (fail_on=critical)
+Status: PASSED - 12/12 passed, 0 failed, 0 errors (0 critical, 0 warning)
+
+RESULT SEVERITY KIND                   CHECK                          TABLE                DETAIL
+PASS   critical uniqueness             fct_grain_unique               fct_daily_ohlcv      business key is unique
+PASS   critical uniqueness             dim_date_key_unique            dim_date             business key is unique
+PASS   critical uniqueness             dim_symbol_key_unique          dim_symbol           business key is unique
+PASS   critical uniqueness             dim_symbol_symbol_unique       dim_symbol           business key is unique
+PASS   critical nulls                  fct_required_fields_not_null   fct_daily_ohlcv      no nulls above 0% across 4 column(s)
+PASS   critical nulls                  stg_required_fields_not_null   stg_daily_ohlcv      no nulls above 0% across 3 column(s)
+PASS   critical referential_integrity  fct_dim_symbol_fk              fct_daily_ohlcv      all foreign keys resolve
+PASS   critical referential_integrity  fct_dim_date_fk                fct_daily_ohlcv      all foreign keys resolve
+PASS   critical row_count              fct_min_rows                   fct_daily_ohlcv      15 row(s) within expected range
+PASS   warning  row_count              dim_symbol_min_rows            dim_symbol           4 row(s) within expected range
+PASS   warning  row_count              dim_date_min_rows              dim_date             4018 row(s) within expected range
+PASS   warning  freshness              fct_freshness                  fct_daily_ohlcv      latest trade_date=2024-01-08 is 0 day(s) old

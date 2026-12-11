@@ -20,3 +20,18 @@ __pycache__/
 
 # Local env secrets
 .env
+
+# dbt artifacts and local DuckDB warehouse
+target/
+dbt_packages/
+*.duckdb
+*.duckdb.wal
+.user.yml
+
+# Orchestration run artifacts
+run/
+.worktrees/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/

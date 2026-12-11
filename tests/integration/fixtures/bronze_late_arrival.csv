@@ -1,0 +1,3 @@
+symbol,Date,Open,High,Low,Close,Adj Close,Volume,source,run_id,ingestion_ts
+AAPL,2023-12-29,180.00,182.00,179.00,181.50,181.50,50000000,yfinance,fixture,2024-01-12T00:00:00
+AAPL,2024-01-03,184.22,185.88,183.43,188.00,188.00,60000000,yfinance,fixture,2024-01-12T00:00:00

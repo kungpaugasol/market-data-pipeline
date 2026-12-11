@@ -1,0 +1,2 @@
+symbol,Date,Open,High,Low,Adj Close,Volume,source,run_id,ingestion_ts
+AAPL,2024-01-02,187.15,188.44,183.89,185.64,82488700,yfinance,fixture,2024-01-10T00:00:00
