@@ -5,9 +5,10 @@ Batch market-data pipeline: Parquet ingestion -> dbt star schema on DuckDB -> CI
 ## Architecture
 
 ```
-yfinance
-   │
-   ▼
+make run ──▶ orchestration   (explicit task DAG, structured logs, fail-fast exit)
+                  │
+yfinance ─────────┤
+                  ▼
 bronze partitioned Parquet   (data/bronze/daily_ohlcv/dt=YYYY-MM-DD/symbol=TICKER/data.parquet)
    │
    ▼
@@ -20,7 +21,7 @@ dbt staging                  (stg_daily_ohlcv: typed, normalized, deduped view)
 fct_daily_ohlcv              (star-schema fact at symbol_key + date_key grain)
    │
    ▼
-CI                           (GitHub Actions: ruff format/lint, pytest, dbt build)
+orchestration summarize      (DuckDB row-count metrics + run ledger)
 ```
 
 ## Stack
@@ -43,12 +44,18 @@ ingestion/
   universe/                    Active symbol universe CSV and loader
 transforms/
   market_data_dbt/             dbt project (models, seeds, macros, tests, DuckDB profiles)
+orchestration/
+  __main__.py                  CLI entrypoint (`python -m orchestration`)
+  config.py                    Env-driven `Settings`, repo-root path resolution
+  dag.py                       Task DAG, topological ordering, cycle/dep validation
+  tasks.py                     validate / ingest / dbt seed·run·test / summarize tasks
+  runner.py                    Sequential executor, structured logging, run ledger
+  logging_utils.py             JSONL structured event logger
 tests/                         pytest suite
 docs/                          Scaffolded documentation directory
 infra/                         Scaffolded infrastructure directory
-orchestration/                 Scaffolded orchestration directory
 .github/workflows/ci.yml       CI workflow running make check
-Makefile                       Unified fmt-check, lint, test, and dbt build targets
+Makefile                       Unified fmt-check, lint, test, dbt build, and pipeline targets
 ```
 
 ## Quickstart
@@ -60,7 +67,102 @@ uv sync --all-extras
 make check
 ```
 
-### Run Ingestion
+## Orchestration
+
+`make run` is the single entrypoint. It executes the full pipeline through an
+explicit task DAG, emits one structured JSON log line per task lifecycle event,
+and exits non-zero if any task fails.
+
+```bash
+make run          # live: yfinance -> bronze Parquet -> dbt -> tests -> metrics
+make run-offline  # deterministic: committed seed -> dbt -> tests -> metrics
+make plan         # print the DAG without executing anything
+```
+
+### Task DAG
+
+```
+validate ──┬──▶ dbt_deps ──┐
+           └──▶ ingest ─────┴──▶ dbt_seed ──▶ dbt_run ──▶ dbt_test ──▶ summarize
+```
+
+| Task | Depends on | Behavior | Idempotency |
+| --- | --- | --- | --- |
+| `validate` | — | Checks dbt project, universe CSV, and source mode | Read-only |
+| `dbt_deps` | `validate` | Installs dbt packages | Re-runnable |
+| `ingest` | `validate` | Fetches/upserts bronze Parquet; skipped when `raw_source=seed` | Upsert per `(symbol, date)`, latest `ingestion_ts` wins |
+| `dbt_seed` | `dbt_deps`, `ingest` | Loads the synthetic seed; skipped when `raw_source=parquet` | `dbt seed` truncates and reloads |
+| `dbt_run` | `dbt_seed` | Builds staging views + mart tables via `--vars` | dbt rebuilds relations deterministically |
+| `dbt_test` | `dbt_run` | Runs all dbt data tests | Pure assertions |
+| `summarize` | `dbt_test` | Reads DuckDB row counts, writes metrics | Read-only |
+
+Skipped tasks count as satisfied for downstream dependencies, so the same
+declared DAG serves both source modes.
+
+### Configuration
+
+All settings come from environment variables (no hardcoded paths or credentials).
+CLI flags (`--raw-source`, `--symbols`, `--date`, `--skip-ingest`, `--run-id`,
+`--log-format`) override the environment.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MDP_RAW_SOURCE` | `parquet` | `parquet` = live ingest + read bronze; `seed` = offline synthetic seed |
+| `MDP_SKIP_INGEST` | `0` | Reuse existing bronze Parquet instead of fetching upstream |
+| `MDP_INGEST_STRICT` | `0` | Fail the ingest task if any symbol fails (0 symbols succeeding always fails) |
+| `MDP_SYMBOLS` | universe CSV | Comma-separated symbol override, e.g. `AAPL,MSFT` |
+| `MDP_TARGET_DATE` | all returned | Keep only rows for a specific `YYYY-MM-DD` |
+| `MDP_BRONZE_ROOT` | `data/bronze` | Bronze Parquet root (also honors `BRONZE_ROOT`) |
+| `MDP_UNIVERSE_PATH` | `ingestion/universe/equities_universe.csv` | Universe CSV (also honors `UNIVERSE_PATH`) |
+| `MDP_DBT_DIR` | `transforms/market_data_dbt` | dbt project directory |
+| `MDP_DUCKDB_PATH` | `<dbt_dir>/dev.duckdb` | Warehouse read for summary metrics |
+| `MDP_RUN_ROOT` | `run` | Run-ledger root |
+| `MDP_RUN_ID` | UTC timestamp | Run identifier / ledger directory name |
+| `MDP_DBT_CMD` | `uv run dbt` | dbt invocation |
+| `MDP_LOG_FORMAT` | `json` | `json` (JSONL) or `text` |
+
+Relative paths are resolved against the repository root, so `make run` works
+from any directory.
+
+### Structured Logs & Run Ledger
+
+Every task emits `task_start` and `task_end` events with `status` and
+`duration_ms`; the run is bracketed by `pipeline_start` / `pipeline_end`.
+Artifacts are written per run:
+
+```
+run/<run_id>/
+  pipeline.log                 JSONL stream of every event
+  tasks/<task>.json            Per-task status, timing, detail, error
+  summary.json                 Overall status, task records, row-count metrics
+```
+
+Exit codes: `0` success, `1` task failure (fail-fast), `2` configuration error,
+`130` interrupt.
+
+### Example Run
+
+```bash
+$ make run
+{"ts":"2026-12-11T19:15:46Z","level":"INFO","event":"pipeline_start","run_id":"20261211T191546Z",...}
+{"event":"task_start","task":"validate","depends_on":[]}
+{"event":"task_end","task":"validate","status":"succeeded","duration_ms":0.06,...}
+{"event":"task_end","task":"ingest","status":"succeeded","duration_ms":3077.02,"detail":"ingested 4/4 symbols ..."}
+{"event":"task_end","task":"dbt_seed","status":"skipped","detail":"raw_source=parquet uses bronze Parquet, no seed required"}
+{"event":"task_end","task":"dbt_run","status":"succeeded","duration_ms":8285.96,"detail":"dbt run complete"}
+{"event":"task_end","task":"dbt_test","status":"succeeded","duration_ms":6035.64,"detail":"dbt test complete"}
+{"event":"pipeline_metrics","row_counts":{"dim_date":4018,"dim_symbol":4,"fct_daily_ohlcv":20}}
+{"event":"pipeline_end","status":"succeeded","duration_ms":21197.13,"run_dir":".../run/20261211T191546Z"}
+$ echo $?
+0
+```
+
+(Lines abridged for readability.) Re-running is safe: ingestion upserts by
+`(symbol, Date)` keeping the latest `ingestion_ts`, and dbt rebuilds relations
+deterministically — a second `make run` leaves `fct_daily_ohlcv` at the same 20
+rows.
+
+## Manual Ingestion
 
 ```bash
 # Full active universe
@@ -73,7 +175,7 @@ uv run python -m ingestion.bronze.daily_ohlcv --symbols AAPL,MSFT
 
 Bronze partitions are written to `data/bronze/daily_ohlcv/dt=<date>/symbol=<ticker>/data.parquet`.
 
-### Run dbt
+## Manual dbt
 
 ```bash
 # Default deterministic seed build from repo root
@@ -98,8 +200,11 @@ The dbt project (`transforms/market_data_dbt`) builds a star schema on DuckDB (`
 
 ### Data Source Modes
 
-- **`seed` (default)**: Reads from the offline synthetic seed `raw_daily_ohlcv` so `make check` and CI are deterministic without network access or local Parquet files.
-- **`parquet`**: Reads real ingested Parquet files from `data/bronze/daily_ohlcv/*/*/*.parquet` (overridable via `bronze_glob`):
+The dbt macro defaults to `seed` so `make check` and CI stay deterministic and
+offline; the orchestrator defaults to `parquet`.
+
+- **`seed`**: Reads from the offline synthetic seed `raw_daily_ohlcv`; used by `make check` and `make run-offline`.
+- **`parquet`**: Reads real ingested Parquet files from `data/bronze/daily_ohlcv/*/*/*.parquet` (overridable via `bronze_glob`); used by `make run`.
 
 ```bash
 cd transforms/market_data_dbt
@@ -117,7 +222,7 @@ make check
 `make check` executes:
 1. `ruff format --check .` (formatting check)
 2. `ruff check .` (linting)
-3. `uv run pytest` (unit/smoke tests)
+3. `uv run pytest` (unit/smoke tests, including DAG ordering, config, and runner exit-code tests)
 4. `make dbt-build` (`dbt deps` + `dbt build --profiles-dir .`, running seeds, models, and data tests)
 
 Key dbt tests enforced on every build:
@@ -127,5 +232,5 @@ Key dbt tests enforced on every build:
 
 ## Status
 
-- **Implemented**: Bronze Parquet ingestion (`ingestion/`), DuckDB dbt star schema (`transforms/market_data_dbt/`), unit & dbt tests, and GitHub Actions CI (`.github/workflows/ci.yml`).
-- **Scaffolded**: `orchestration/`, `infra/`, and `docs/` (currently placeholder directories).
+- **Implemented**: Bronze Parquet ingestion (`ingestion/`), DuckDB dbt star schema (`transforms/market_data_dbt/`), orchestrator with explicit DAG + structured logging (`orchestration/`), unit & dbt tests, and GitHub Actions CI (`.github/workflows/ci.yml`).
+- **Scaffolded**: `infra/` and `docs/` (currently placeholder directories).

@@ -3,7 +3,7 @@ SHELL := /bin/bash
 
 DBT_DIR := transforms/market_data_dbt
 
-.PHONY: check fmt fmt-check lint test dbt-build dbt-seed dbt-clean
+.PHONY: check fmt fmt-check lint test dbt-build dbt-seed dbt-clean run run-offline plan
 
 check: fmt-check lint test dbt-build
 
@@ -27,3 +27,15 @@ dbt-seed:
 
 dbt-clean:
 	cd $(DBT_DIR) && uv run dbt clean
+
+# Full pipeline: ingest bronze Parquet -> dbt seed/run/test -> metrics.
+run:
+	uv run python -m orchestration
+
+# Offline, deterministic path (committed seed, no network).
+run-offline:
+	MDP_RAW_SOURCE=seed uv run python -m orchestration
+
+# Print the orchestration DAG without executing.
+plan:
+	uv run python -m orchestration --list

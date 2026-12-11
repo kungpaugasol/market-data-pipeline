@@ -18,3 +18,12 @@ jobs:
         run: uv sync --all-extras
       - name: Run checks
         run: make check
+      - name: Run orchestration end-to-end (offline)
+        run: make run-offline
+      - name: Upload orchestration run ledger
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: orchestration-run
+          path: run/
+          if-no-files-found: ignore
