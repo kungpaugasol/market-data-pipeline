@@ -66,6 +66,14 @@ Dependencies: P1→P2; P3,P4 after P2; P5 after P4; P8 before P11; P9 before P11
 | I2 | Incremental fact model + lookback + full-refresh config | `transforms/market_data_dbt/models/marts/fct_daily_ohlcv.sql`, `dbt_project.yml`, `orchestration/{config,tasks,__main__}.py`, `Makefile` | `make check` |
 | I3 | Late-arrival integration proof + README per-model strategy docs | `tests/integration/*`, `README.md`, `transforms/market_data_dbt/README.md` | `make test-integration` |
 
+## Data quality extension
+
+| ID | Purpose | Owned files | Verify |
+|----|---------|-------------|--------|
+| DQ1 | Declarative checks + gate + report/history engine + CLI | `data_quality/**` | `uv run python -m data_quality --list` |
+| DQ2 | Orchestration `dq_check` task, settings, flags, Makefile target | `orchestration/{config,tasks,__main__}.py`, `Makefile`, `pyproject.toml` | `make check` |
+| DQ3 | Docs, sample artifacts, pass/fail unit + integration coverage | `README.md`, `docs/data_quality_*`, `tests/test_data_quality.py`, `tests/integration/test_pipeline_e2e.py` | `make check` |
+
 ## Risks
 - P1 must resolve `dbt-duckdb` + pandas pins on 3.12; verify before any model work.
 - Seed is synthetic — label clearly so it can't mask ingestion bugs.

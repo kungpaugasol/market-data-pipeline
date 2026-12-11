@@ -217,6 +217,65 @@ def task_summarize(ctx: TaskContext) -> TaskResult:
     return TaskResult.succeeded(json.dumps(counts))
 
 
+def task_dq_check(ctx: TaskContext) -> TaskResult:
+    """Run post-pipeline data-quality checks and persist the quality report.
+
+    The report always lands in the run ledger and appends to the shared history
+    log. A gate failure raises ``TaskError`` so the pipeline exits non-zero while
+    still leaving the artifacts on disk for inspection.
+    """
+    settings = _settings(ctx)
+    if not settings.dq_enabled:
+        return TaskResult.skipped("data quality checks disabled (MDP_DQ_ENABLED=0)")
+
+    from data_quality.config import DQConfig
+    from data_quality.engine import run_quality_checks
+
+    config = DQConfig(
+        fail_on=settings.dq_fail_on,
+        max_age_days=settings.dq_max_age_days,
+        as_of=date.fromisoformat(settings.dq_as_of) if settings.dq_as_of else None,
+        min_fact_rows=settings.dq_min_fact_rows,
+        min_symbols=settings.dq_min_symbols,
+        history_path=settings.dq_history_path,
+    )
+    report_dir = ctx.run_dir / "data_quality"
+    report = run_quality_checks(
+        settings.duckdb_path,
+        config=config,
+        run_id=settings.run_id,
+        raw_source=settings.raw_source,
+        report_dir=report_dir,
+        history_path=settings.dq_history_path,
+    )
+    summary = report.summary()
+    ctx.logger.emit(
+        "data_quality_report",
+        status=report.status,
+        gate=report.gate,
+        fail_on=report.fail_on,
+        summary=summary,
+        report_path=str(report_dir / "report.json"),
+        history_path=str(settings.dq_history_path),
+    )
+    detail = json.dumps(
+        {
+            "status": report.status,
+            "gate": report.gate,
+            "summary": summary,
+            "report": str(report_dir / "report.json"),
+        }
+    )
+    if report.gate == "fail":
+        raise TaskError(
+            "data quality gate failed: "
+            f"{summary['critical_failures']} critical, "
+            f"{summary['warning_failures']} warning failure(s); "
+            f"report={report_dir / 'report.json'}"
+        )
+    return TaskResult.succeeded(detail)
+
+
 TASKS: tuple[Task, ...] = (
     Task(
         "validate",
@@ -259,5 +318,11 @@ TASKS: tuple[Task, ...] = (
         task_summarize,
         depends_on=("dbt_test",),
         description="Emit warehouse row-count metrics",
+    ),
+    Task(
+        "dq_check",
+        task_dq_check,
+        depends_on=("summarize",),
+        description="Run post-pipeline data-quality checks and persist reports",
     ),
 )

@@ -20,6 +20,13 @@ ENV_KEYS = (
     "MDP_BACKFILL_CHUNK_DAYS",
     "MDP_BACKFILL_STATE_DIR",
     "MDP_BACKFILL_RESUME",
+    "MDP_DQ_ENABLED",
+    "MDP_DQ_FAIL_ON",
+    "MDP_DQ_MAX_AGE_DAYS",
+    "MDP_DQ_AS_OF",
+    "MDP_DQ_MIN_FACT_ROWS",
+    "MDP_DQ_MIN_SYMBOLS",
+    "MDP_DQ_HISTORY_PATH",
     "MDP_SYMBOLS",
     "MDP_TARGET_DATE",
     "MDP_BRONZE_ROOT",
@@ -74,7 +81,9 @@ def test_declared_pipeline_dag_is_valid():
     assert names.index("validate") < names.index("ingest")
     assert names.index("ingest") < names.index("dbt_run")
     assert names.index("dbt_run") < names.index("dbt_test")
-    assert names[-1] == "summarize"
+    assert names.index("dbt_test") < names.index("summarize")
+    assert names.index("summarize") < names.index("dq_check")
+    assert names[-1] == "dq_check"
     assert len(describe(TASKS)) == len(TASKS)
 
 
@@ -90,6 +99,13 @@ def test_load_settings_defaults():
     assert settings.full_refresh is False
     assert settings.incremental_lookback_days == 7
     assert settings.dbt_vars()["incremental_lookback_days"] == "7"
+    assert settings.dq_enabled is True
+    assert settings.dq_fail_on == "critical"
+    assert settings.dq_max_age_days == 7
+    assert settings.dq_min_fact_rows == 1
+    assert settings.dq_min_symbols == 1
+    assert settings.dq_history_path.name == "history.jsonl"
+    assert settings.dq_history_path.parent.name == "data_quality"
 
 
 def test_load_settings_env_overrides(monkeypatch):
@@ -98,6 +114,12 @@ def test_load_settings_env_overrides(monkeypatch):
     monkeypatch.setenv("MDP_SKIP_INGEST", "1")
     monkeypatch.setenv("MDP_FULL_REFRESH", "1")
     monkeypatch.setenv("MDP_INCREMENTAL_LOOKBACK_DAYS", "14")
+    monkeypatch.setenv("MDP_DQ_FAIL_ON", "warning")
+    monkeypatch.setenv("MDP_DQ_MAX_AGE_DAYS", "3")
+    monkeypatch.setenv("MDP_DQ_MIN_FACT_ROWS", "10")
+    monkeypatch.setenv("MDP_DQ_MIN_SYMBOLS", "2")
+    monkeypatch.setenv("MDP_DQ_AS_OF", "2024-01-08")
+    monkeypatch.setenv("MDP_DQ_ENABLED", "0")
     monkeypatch.setenv("MDP_RUN_ID", "unit-run")
 
     settings = load_settings()
@@ -108,10 +130,38 @@ def test_load_settings_env_overrides(monkeypatch):
     assert settings.ingest_enabled is False
     assert settings.full_refresh is True
     assert settings.incremental_lookback_days == 14
+    assert settings.dq_enabled is False
+    assert settings.dq_fail_on == "warning"
+    assert settings.dq_max_age_days == 3
+    assert settings.dq_as_of == "2024-01-08"
+    assert settings.dq_min_fact_rows == 10
+    assert settings.dq_min_symbols == 2
 
 
 def test_load_settings_rejects_bad_source(monkeypatch):
     monkeypatch.setenv("MDP_RAW_SOURCE", "bogus")
+    with pytest.raises(ConfigError):
+        load_settings()
+
+
+def test_load_settings_rejects_bad_dq_options(monkeypatch):
+    monkeypatch.setenv("MDP_DQ_FAIL_ON", "sometimes")
+    with pytest.raises(ConfigError):
+        load_settings()
+    monkeypatch.setenv("MDP_DQ_FAIL_ON", "critical")
+    monkeypatch.setenv("MDP_DQ_MAX_AGE_DAYS", "-1")
+    with pytest.raises(ConfigError):
+        load_settings()
+    monkeypatch.setenv("MDP_DQ_MAX_AGE_DAYS", "7")
+    monkeypatch.setenv("MDP_DQ_MIN_FACT_ROWS", "nope")
+    with pytest.raises(ConfigError):
+        load_settings()
+    monkeypatch.setenv("MDP_DQ_MIN_FACT_ROWS", "1")
+    monkeypatch.setenv("MDP_DQ_MIN_SYMBOLS", "-1")
+    with pytest.raises(ConfigError):
+        load_settings()
+    monkeypatch.setenv("MDP_DQ_MIN_SYMBOLS", "1")
+    monkeypatch.setenv("MDP_DQ_AS_OF", "not-a-date")
     with pytest.raises(ConfigError):
         load_settings()
 

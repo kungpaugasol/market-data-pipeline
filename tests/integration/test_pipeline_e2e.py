@@ -7,6 +7,8 @@ These tests exercise the real dependency chain: fixture Parquet -> orchestrator
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 pytestmark = pytest.mark.integration
@@ -32,6 +34,7 @@ def test_happy_path_builds_star_schema_and_records_metrics(harness):
     assert statuses["dbt_run"] == "succeeded"
     assert statuses["dbt_test"] == "succeeded"
     assert statuses["summarize"] == "succeeded"
+    assert statuses["dq_check"] == "succeeded"
 
     for task in (
         "validate",
@@ -41,8 +44,17 @@ def test_happy_path_builds_star_schema_and_records_metrics(harness):
         "dbt_run",
         "dbt_test",
         "summarize",
+        "dq_check",
     ):
         assert (harness.run_dir / "tasks" / f"{task}.json").is_file()
+
+    report = json.loads((harness.run_dir / "data_quality" / "report.json").read_text())
+    assert report["status"] in {"passed", "warned"}
+    assert report["gate"] == "pass"
+    assert report["summary"]["total"] == len(report["checks"])
+    assert (harness.run_dir / "data_quality" / "summary.txt").is_file()
+    history = (harness.workspace.run_root / "data_quality" / "history.jsonl").read_text()
+    assert json.loads(history.splitlines()[-1])["run_id"] == harness.settings.run_id
 
     events = harness.events()
     assert events[0]["event"] == "pipeline_start"
@@ -50,6 +62,8 @@ def test_happy_path_builds_star_schema_and_records_metrics(harness):
     assert events[-1]["status"] == "succeeded"
     metrics = [event for event in events if event["event"] == "pipeline_metrics"]
     assert metrics[-1]["row_counts"] == summary["row_counts"]
+    quality = [event for event in events if event["event"] == "data_quality_report"]
+    assert quality[-1]["gate"] == "pass"
 
     # Intermediate state: staging deduplicates by latest ingestion_ts.
     staged = harness.query(

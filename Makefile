@@ -3,7 +3,7 @@ SHELL := /bin/bash
 
 DBT_DIR := transforms/market_data_dbt
 
-.PHONY: check fmt fmt-check lint test test-integration dbt-build dbt-build-full dbt-seed dbt-clean run run-offline run-full backfill plan
+.PHONY: check fmt fmt-check lint test test-integration dbt-build dbt-build-full dbt-seed dbt-clean run run-offline run-full backfill plan dq
 
 check: fmt-check lint test dbt-build
 
@@ -63,3 +63,7 @@ backfill:
 # Print the orchestration DAG without executing.
 plan:
 	uv run python -m orchestration --list
+
+# Run data-quality checks against the local DuckDB warehouse and write reports.
+dq:
+	uv run python -m data_quality

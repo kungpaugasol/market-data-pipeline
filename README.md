@@ -21,7 +21,10 @@ dbt staging                  (stg_daily_ohlcv: typed, normalized, deduped view)
 fct_daily_ohlcv              (star-schema fact at symbol_key + date_key grain)
    │
    ▼
-orchestration summarize      (DuckDB row-count metrics + run ledger)
+orchestration summarize      (DuckDB row-count metrics)
+   │
+   ▼
+data_quality dq_check        (nulls / uniqueness / referential / row-count / freshness → JSON + history)
 ```
 
 ## Stack
@@ -50,9 +53,15 @@ orchestration/
   __main__.py                  CLI entrypoint (`python -m orchestration`)
   config.py                    Env-driven `Settings`, repo-root path resolution
   dag.py                       Task DAG, topological ordering, cycle/dep validation
-  tasks.py                     validate / ingest / dbt seed·run·test / summarize tasks
+  tasks.py                     validate / ingest / dbt seed·run·test / summarize / dq_check
   runner.py                    Sequential executor, structured logging, run ledger
   logging_utils.py             JSONL structured event logger
+data_quality/
+  checks.py                    Null, uniqueness, referential, row-count, freshness checks
+  engine.py                    Check catalog, fail/warn gate, JSON/human/history writers
+  config.py                    DQ thresholds and gate policy (`MDP_DQ_*`)
+  models.py                    CheckResult / QualityReport typed result objects
+  __main__.py                  CLI (`python -m data_quality`)
 tests/                         pytest suite (unit + tests/integration end-to-end)
 docs/                          Scaffolded documentation directory
 infra/                         Scaffolded infrastructure directory
@@ -86,7 +95,7 @@ make plan         # print the DAG without executing anything
 
 ```
 validate ──┬──▶ dbt_deps ──┐
-           └──▶ ingest ─────┴──▶ dbt_seed ──▶ dbt_run ──▶ dbt_test ──▶ summarize
+           └──▶ ingest ─────┴──▶ dbt_seed ──▶ dbt_run ──▶ dbt_test ──▶ summarize ──▶ dq_check
 ```
 
 | Task | Depends on | Behavior | Idempotency |
@@ -98,6 +107,7 @@ validate ──┬──▶ dbt_deps ──┐
 | `dbt_run` | `dbt_seed` | Builds staging views and applies the incremental / full-refresh mart path | Idempotent merge on model keys; `--full-refresh` rebuilds history |
 | `dbt_test` | `dbt_run` | Runs all dbt data tests | Pure assertions |
 | `summarize` | `dbt_test` | Reads DuckDB row counts, writes metrics | Read-only |
+| `dq_check` | `summarize` | Runs post-pipeline data-quality checks, writes JSON/human/history artifacts, applies the fail/warn gate | Read-only checks; append-only history |
 
 Skipped tasks count as satisfied for downstream dependencies, so the same
 declared DAG serves both source modes.
@@ -108,7 +118,9 @@ All settings come from environment variables (no hardcoded paths or credentials)
 CLI flags (`--raw-source`, `--symbols`, `--date`, `--skip-ingest`,
 `--backfill-start`, `--backfill-end`, `--backfill-chunk-days`,
 `--backfill-state-dir`, `--backfill-resume`, `--full-refresh`,
-`--incremental-lookback-days`, `--run-id`, `--log-format`) override the
+`--incremental-lookback-days`, `--dq-enabled`, `--dq-fail-on`,
+`--dq-max-age-days`, `--dq-as-of`, `--dq-min-fact-rows`, `--dq-min-symbols`,
+`--dq-history-path`, `--run-id`, `--log-format`) override the
 environment.
 
 | Variable | Default | Purpose |
@@ -125,6 +137,13 @@ environment.
 | `MDP_BACKFILL_CHUNK_DAYS` | `1` | Calendar days per backfill chunk |
 | `MDP_BACKFILL_STATE_DIR` | `run/backfill` | Directory for resumable backfill ledgers keyed by request fingerprint |
 | `MDP_BACKFILL_RESUME` | `1` | Skip chunks already marked complete in the ledger |
+| `MDP_DQ_ENABLED` | `1` | Run post-pipeline data-quality checks |
+| `MDP_DQ_FAIL_ON` | `critical` | Gate policy: `critical`, `warning`, or `never` |
+| `MDP_DQ_MAX_AGE_DAYS` | `7` | Maximum allowed age of the newest fact `trade_date` before freshness warns |
+| `MDP_DQ_AS_OF` | today | Reference date (`YYYY-MM-DD`) for freshness, useful for replays and tests |
+| `MDP_DQ_MIN_FACT_ROWS` | `1` | Minimum `fct_daily_ohlcv` row count |
+| `MDP_DQ_MIN_SYMBOLS` | `1` | Minimum `dim_symbol` row count |
+| `MDP_DQ_HISTORY_PATH` | `run/data_quality/history.jsonl` | Append-only quality trend log |
 | `MDP_BRONZE_ROOT` | `data/bronze` | Bronze Parquet root (also honors `BRONZE_ROOT`) |
 | `MDP_UNIVERSE_PATH` | `ingestion/universe/equities_universe.csv` | Universe CSV (also honors `UNIVERSE_PATH`) |
 | `MDP_DBT_DIR` | `transforms/market_data_dbt` | dbt project directory |
@@ -315,6 +334,71 @@ cd transforms/market_data_dbt
 uv run dbt build --profiles-dir . --vars '{raw_source: parquet}'
 ```
 
+## Data Quality
+
+Post-pipeline checks run as the final orchestrated task (`dq_check`, after
+`summarize`). The `data_quality` package evaluates declarative checks against
+DuckDB, writes a structured JSON report plus a human-readable summary, appends a
+compact record to a history log for trend analysis, and gates the run according
+to the configured policy.
+
+```bash
+make dq                                        # run against transforms/market_data_dbt/dev.duckdb
+uv run python -m data_quality --json           # machine-readable report
+uv run python -m data_quality --list           # list the declared check catalog
+uv run python -m data_quality --fail-on warning --report-dir run/dq-sample
+```
+
+### Check Catalog
+
+Each check records `status` (`passed` / `failed` / `error`), `severity`, the
+observed value, the expected threshold, and a human-readable detail. A missing
+table or SQL error becomes an `error` result instead of aborting the report.
+
+| Check | Type | Target | Severity | Threshold / expectation |
+| --- | --- | --- | --- | --- |
+| `fct_grain_unique` | uniqueness | `fct_daily_ohlcv(symbol_key, date_key)` | critical | 0 duplicate keys |
+| `dim_date_key_unique` | uniqueness | `dim_date.date_key` | critical | 0 duplicate keys |
+| `dim_symbol_key_unique` | uniqueness | `dim_symbol.symbol_key` | critical | 0 duplicate keys |
+| `dim_symbol_symbol_unique` | uniqueness | `dim_symbol.symbol` | critical | 0 duplicate keys |
+| `fct_required_fields_not_null` | nulls | `fct_daily_ohlcv(symbol_key, date_key, close, volume)` | critical | null fraction `<= 0` |
+| `stg_required_fields_not_null` | nulls | `stg_daily_ohlcv(symbol, trade_date, close)` | critical | null fraction `<= 0` |
+| `fct_dim_symbol_fk` | referential integrity | `fct_daily_ohlcv.symbol_key → dim_symbol.symbol_key` | critical | 0 orphan fact rows |
+| `fct_dim_date_fk` | referential integrity | `fct_daily_ohlcv.date_key → dim_date.date_key` | critical | 0 orphan fact rows |
+| `fct_min_rows` | row count | `fct_daily_ohlcv` | critical | `>= MDP_DQ_MIN_FACT_ROWS` (default 1) |
+| `dim_symbol_min_rows` | row count | `dim_symbol` | warning | `>= MDP_DQ_MIN_SYMBOLS` (default 1) |
+| `dim_date_min_rows` | row count | `dim_date` | warning | `>= 365` |
+| `fct_freshness` | freshness | `fct_daily_ohlcv.trade_date` | warning | age `<= MDP_DQ_MAX_AGE_DAYS` (default 7) relative to `MDP_DQ_AS_OF`/today |
+
+### Fail Policy
+
+`MDP_DQ_FAIL_ON` (or `--dq-fail-on`) controls whether a failed check fails the
+pipeline:
+
+- `critical` (default) — fail the run on any failed/errored `critical` check;
+  warnings are reported but do not fail.
+- `warning` — fail on any `critical` or `warning` failure.
+- `never` — report-only/audit mode; the pipeline never fails on quality results.
+
+Set `MDP_DQ_ENABLED=0` (or `--no-dq`) to skip the task entirely. The task still
+writes its artifacts before raising, so a failed gate leaves the JSON report and
+history record on disk for inspection.
+
+### Report and History Artifacts
+
+Each orchestrated run writes:
+
+```
+run/<run_id>/data_quality/report.json     # structured report (JSON)
+run/<run_id>/data_quality/summary.txt     # human-readable summary
+run/data_quality/history.jsonl            # one compact record per run (trend data)
+```
+
+`history.jsonl` captures the run id, status, gate, pass/fail counts by severity,
+and each check's status, so dashboards can trend quality over time. Committed
+sample artifacts live at [`docs/data_quality_report.example.json`](docs/data_quality_report.example.json)
+and [`docs/data_quality_summary.example.txt`](docs/data_quality_summary.example.txt).
+
 ## Quality & Testing
 
 Run the full check suite with:
@@ -328,6 +412,10 @@ make check
 2. `ruff check .` (linting)
 3. `uv run pytest` (unit/smoke tests, including DAG ordering, config, and runner exit-code tests)
 4. `make dbt-build` (`dbt deps` + `dbt build --profiles-dir .`, running seeds, models, and data tests)
+
+`make dq` runs the standalone data-quality CLI against the local warehouse;
+`tests/test_data_quality.py` covers passing and failing paths for every check
+type, the configurable gate policy, and report/history persistence.
 
 ### Integration tests
 
@@ -348,5 +436,5 @@ Key dbt tests enforced on every build:
 
 ## Status
 
-- **Implemented**: Bronze Parquet ingestion (`ingestion/`), chunked/resumable historical backfill (`ingestion/backfill.py`), watermark-driven incremental dbt models with full-refresh support, a reusable DuckDB incremental loader (`ingestion/incremental.py`), DuckDB dbt star schema (`transforms/market_data_dbt/`), orchestrator with explicit DAG + structured logging (`orchestration/`), unit, dbt, and end-to-end integration tests (`tests/integration/`), and GitHub Actions CI (`.github/workflows/ci.yml`).
+- **Implemented**: Bronze Parquet ingestion (`ingestion/`), chunked/resumable historical backfill (`ingestion/backfill.py`), watermark-driven incremental dbt models with full-refresh support, a reusable DuckDB incremental loader (`ingestion/incremental.py`), DuckDB dbt star schema (`transforms/market_data_dbt/`), orchestrator with explicit DAG + structured logging (`orchestration/`), post-pipeline data-quality checks with JSON/history reports (`data_quality/`), unit, dbt, and end-to-end integration tests (`tests/integration/`), and GitHub Actions CI (`.github/workflows/ci.yml`).
 - **Scaffolded**: `infra/` and `docs/` (currently placeholder directories).

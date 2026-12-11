@@ -1,0 +1,243 @@
+{
+  "report_version": 1,
+  "run_id": "example-run",
+  "generated_at": "2026-12-11T21:35:41.256695+00:00",
+  "warehouse": "transforms/market_data_dbt/dev.duckdb",
+  "raw_source": "manual",
+  "fail_on": "critical",
+  "status": "passed",
+  "gate": "pass",
+  "summary": {
+    "total": 12,
+    "passed": 12,
+    "failed": 0,
+    "errors": 0,
+    "critical_failures": 0,
+    "warning_failures": 0,
+    "info_failures": 0
+  },
+  "checks": [
+    {
+      "name": "fct_grain_unique",
+      "kind": "uniqueness",
+      "table": "fct_daily_ohlcv",
+      "severity": "critical",
+      "status": "passed",
+      "observed": {
+        "columns": [
+          "symbol_key",
+          "date_key"
+        ],
+        "duplicate_key_groups": 0,
+        "duplicate_rows": 0
+      },
+      "expected": {
+        "max_duplicate_key_groups": 0
+      },
+      "detail": "business key is unique"
+    },
+    {
+      "name": "dim_date_key_unique",
+      "kind": "uniqueness",
+      "table": "dim_date",
+      "severity": "critical",
+      "status": "passed",
+      "observed": {
+        "columns": [
+          "date_key"
+        ],
+        "duplicate_key_groups": 0,
+        "duplicate_rows": 0
+      },
+      "expected": {
+        "max_duplicate_key_groups": 0
+      },
+      "detail": "business key is unique"
+    },
+    {
+      "name": "dim_symbol_key_unique",
+      "kind": "uniqueness",
+      "table": "dim_symbol",
+      "severity": "critical",
+      "status": "passed",
+      "observed": {
+        "columns": [
+          "symbol_key"
+        ],
+        "duplicate_key_groups": 0,
+        "duplicate_rows": 0
+      },
+      "expected": {
+        "max_duplicate_key_groups": 0
+      },
+      "detail": "business key is unique"
+    },
+    {
+      "name": "dim_symbol_symbol_unique",
+      "kind": "uniqueness",
+      "table": "dim_symbol",
+      "severity": "critical",
+      "status": "passed",
+      "observed": {
+        "columns": [
+          "symbol"
+        ],
+        "duplicate_key_groups": 0,
+        "duplicate_rows": 0
+      },
+      "expected": {
+        "max_duplicate_key_groups": 0
+      },
+      "detail": "business key is unique"
+    },
+    {
+      "name": "fct_required_fields_not_null",
+      "kind": "nulls",
+      "table": "fct_daily_ohlcv",
+      "severity": "critical",
+      "status": "passed",
+      "observed": {
+        "rows": 15,
+        "columns": {
+          "symbol_key": {
+            "nulls": 0,
+            "null_fraction": 0.0
+          },
+          "date_key": {
+            "nulls": 0,
+            "null_fraction": 0.0
+          },
+          "close": {
+            "nulls": 0,
+            "null_fraction": 0.0
+          },
+          "volume": {
+            "nulls": 0,
+            "null_fraction": 0.0
+          }
+        }
+      },
+      "expected": {
+        "max_null_fraction": 0.0
+      },
+      "detail": "no nulls above 0% across 4 column(s)"
+    },
+    {
+      "name": "stg_required_fields_not_null",
+      "kind": "nulls",
+      "table": "stg_daily_ohlcv",
+      "severity": "critical",
+      "status": "passed",
+      "observed": {
+        "rows": 15,
+        "columns": {
+          "symbol": {
+            "nulls": 0,
+            "null_fraction": 0.0
+          },
+          "trade_date": {
+            "nulls": 0,
+            "null_fraction": 0.0
+          },
+          "close": {
+            "nulls": 0,
+            "null_fraction": 0.0
+          }
+        }
+      },
+      "expected": {
+        "max_null_fraction": 0.0
+      },
+      "detail": "no nulls above 0% across 3 column(s)"
+    },
+    {
+      "name": "fct_dim_symbol_fk",
+      "kind": "referential_integrity",
+      "table": "fct_daily_ohlcv",
+      "severity": "critical",
+      "status": "passed",
+      "observed": {
+        "orphan_rows": 0
+      },
+      "expected": {
+        "max_orphans": 0
+      },
+      "detail": "all foreign keys resolve"
+    },
+    {
+      "name": "fct_dim_date_fk",
+      "kind": "referential_integrity",
+      "table": "fct_daily_ohlcv",
+      "severity": "critical",
+      "status": "passed",
+      "observed": {
+        "orphan_rows": 0
+      },
+      "expected": {
+        "max_orphans": 0
+      },
+      "detail": "all foreign keys resolve"
+    },
+    {
+      "name": "fct_min_rows",
+      "kind": "row_count",
+      "table": "fct_daily_ohlcv",
+      "severity": "critical",
+      "status": "passed",
+      "observed": {
+        "row_count": 15
+      },
+      "expected": {
+        "min_rows": 1,
+        "max_rows": null
+      },
+      "detail": "15 row(s) within expected range"
+    },
+    {
+      "name": "dim_symbol_min_rows",
+      "kind": "row_count",
+      "table": "dim_symbol",
+      "severity": "warning",
+      "status": "passed",
+      "observed": {
+        "row_count": 4
+      },
+      "expected": {
+        "min_rows": 1,
+        "max_rows": null
+      },
+      "detail": "4 row(s) within expected range"
+    },
+    {
+      "name": "dim_date_min_rows",
+      "kind": "row_count",
+      "table": "dim_date",
+      "severity": "warning",
+      "status": "passed",
+      "observed": {
+        "row_count": 4018
+      },
+      "expected": {
+        "min_rows": 365,
+        "max_rows": null
+      },
+      "detail": "4018 row(s) within expected range"
+    },
+    {
+      "name": "fct_freshness",
+      "kind": "freshness",
+      "table": "fct_daily_ohlcv",
+      "severity": "warning",
+      "status": "passed",
+      "observed": {
+        "max_value": "2024-01-08",
+        "age_days": 0
+      },
+      "expected": {
+        "max_age_days": 7,
+        "as_of": "2024-01-08"
+      },
+      "detail": "latest trade_date=2024-01-08 is 0 day(s) old"
+    }
+  ]
+}

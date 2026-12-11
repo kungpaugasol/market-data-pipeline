@@ -66,6 +66,46 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="skip already-completed backfill chunks (default: true)",
     )
+    parser.add_argument(
+        "--dq-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="run post-pipeline data-quality checks (default: true)",
+    )
+    parser.add_argument(
+        "--dq-fail-on",
+        choices=("critical", "warning", "never"),
+        default=None,
+        help="data-quality gate policy (default: critical)",
+    )
+    parser.add_argument(
+        "--dq-max-age-days",
+        type=int,
+        default=None,
+        help="freshness SLA in days (default: 7)",
+    )
+    parser.add_argument(
+        "--dq-as-of",
+        default=None,
+        help="freshness reference date YYYY-MM-DD (default: today)",
+    )
+    parser.add_argument(
+        "--dq-min-fact-rows",
+        type=int,
+        default=None,
+        help="minimum fact row count (default: 1)",
+    )
+    parser.add_argument(
+        "--dq-min-symbols",
+        type=int,
+        default=None,
+        help="minimum symbol-dimension row count (default: 1)",
+    )
+    parser.add_argument(
+        "--dq-history-path",
+        default=None,
+        help="append-only data-quality history JSONL path",
+    )
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--log-format", choices=("json", "text"), default=None)
     return parser.parse_args(argv)
@@ -92,6 +132,13 @@ def main(argv: list[str] | None = None) -> int:
             backfill_chunk_days=args.backfill_chunk_days,
             backfill_state_dir=args.backfill_state_dir,
             backfill_resume=args.backfill_resume,
+            dq_enabled=args.dq_enabled,
+            dq_fail_on=args.dq_fail_on,
+            dq_max_age_days=args.dq_max_age_days,
+            dq_as_of=args.dq_as_of,
+            dq_min_fact_rows=args.dq_min_fact_rows,
+            dq_min_symbols=args.dq_min_symbols,
+            dq_history_path=args.dq_history_path,
             run_id=args.run_id,
             log_format=args.log_format,
         )

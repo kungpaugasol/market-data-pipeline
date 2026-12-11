@@ -15,6 +15,13 @@ launched from any working directory. No paths or credentials are hardcoded:
 ``MDP_BACKFILL_CHUNK_DAYS`` int      (default: 1; calendar days per backfill chunk)
 ``MDP_BACKFILL_STATE_DIR`` path      (default: repo ``run/backfill``)
 ``MDP_BACKFILL_RESUME`` 1 | 0        (default: 1; skip completed backfill chunks)
+``MDP_DQ_ENABLED``   1 | 0            (default: 1; run post-pipeline data-quality checks)
+``MDP_DQ_FAIL_ON``   critical | warning | never (default: critical)
+``MDP_DQ_MAX_AGE_DAYS`` int           (default: 7; freshness SLA in days)
+``MDP_DQ_AS_OF``     yyyy-mm-dd       (default: today; freshness reference date)
+``MDP_DQ_MIN_FACT_ROWS`` int          (default: 1; minimum fact row count)
+``MDP_DQ_MIN_SYMBOLS`` int            (default: 1; minimum symbol-dimension row count)
+``MDP_DQ_HISTORY_PATH`` path          (default: repo ``run/data_quality/history.jsonl``)
 ``MDP_BRONZE_ROOT``  bronze parquet root (default: repo ``data/bronze``)
 ``MDP_UNIVERSE_PATH`` universe CSV (default: repo ``ingestion/universe/...``)
 ``MDP_DBT_DIR``      dbt project dir (default: repo ``transforms/market_data_dbt``)
@@ -37,6 +44,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 VALID_RAW_SOURCES = ("seed", "parquet")
 VALID_LOG_FORMATS = ("json", "text")
+VALID_DQ_FAIL_ON = ("critical", "warning", "never")
 
 
 class ConfigError(ValueError):
@@ -104,6 +112,13 @@ class Settings:
     backfill_chunk_days: int
     backfill_state_dir: Path
     backfill_resume: bool
+    dq_enabled: bool
+    dq_fail_on: str
+    dq_max_age_days: int
+    dq_as_of: str | None
+    dq_min_fact_rows: int
+    dq_min_symbols: int
+    dq_history_path: Path
     dbt_command: tuple[str, ...]
     log_format: str
 
@@ -156,6 +171,13 @@ class Settings:
             "backfill_end": self.backfill_end,
             "backfill_chunk_days": self.backfill_chunk_days,
             "backfill_resume": self.backfill_resume,
+            "dq_enabled": self.dq_enabled,
+            "dq_fail_on": self.dq_fail_on,
+            "dq_max_age_days": self.dq_max_age_days,
+            "dq_as_of": self.dq_as_of,
+            "dq_min_fact_rows": self.dq_min_fact_rows,
+            "dq_min_symbols": self.dq_min_symbols,
+            "dq_history_path": str(self.dq_history_path),
             "run_id": self.run_id,
             "log_format": self.log_format,
         }
@@ -178,6 +200,13 @@ def load_settings(
     backfill_chunk_days: int | None = None,
     backfill_state_dir: str | None = None,
     backfill_resume: bool | None = None,
+    dq_enabled: bool | None = None,
+    dq_fail_on: str | None = None,
+    dq_max_age_days: int | None = None,
+    dq_as_of: str | None = None,
+    dq_min_fact_rows: int | None = None,
+    dq_min_symbols: int | None = None,
+    dq_history_path: str | None = None,
     run_id: str | None = None,
     log_format: str | None = None,
 ) -> Settings:
@@ -255,6 +284,54 @@ def load_settings(
         backfill_state_dir or _env("MDP_BACKFILL_STATE_DIR"), run_root / "backfill"
     )
 
+    resolved_dq_fail_on = (dq_fail_on or _env("MDP_DQ_FAIL_ON") or "critical").lower()
+    if resolved_dq_fail_on not in VALID_DQ_FAIL_ON:
+        raise ConfigError(
+            f"MDP_DQ_FAIL_ON must be one of {VALID_DQ_FAIL_ON}, got {resolved_dq_fail_on!r}"
+        )
+
+    raw_dq_max_age = (
+        dq_max_age_days if dq_max_age_days is not None else _env("MDP_DQ_MAX_AGE_DAYS") or "7"
+    )
+    try:
+        resolved_dq_max_age = int(raw_dq_max_age)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"MDP_DQ_MAX_AGE_DAYS must be an integer, got {raw_dq_max_age!r}"
+        ) from exc
+    if resolved_dq_max_age < 0:
+        raise ConfigError("MDP_DQ_MAX_AGE_DAYS must be >= 0")
+
+    raw_dq_min_fact = (
+        dq_min_fact_rows if dq_min_fact_rows is not None else _env("MDP_DQ_MIN_FACT_ROWS") or "1"
+    )
+    try:
+        resolved_dq_min_fact = int(raw_dq_min_fact)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"MDP_DQ_MIN_FACT_ROWS must be an integer, got {raw_dq_min_fact!r}"
+        ) from exc
+    if resolved_dq_min_fact < 0:
+        raise ConfigError("MDP_DQ_MIN_FACT_ROWS must be >= 0")
+
+    raw_dq_min_symbols = (
+        dq_min_symbols if dq_min_symbols is not None else _env("MDP_DQ_MIN_SYMBOLS") or "1"
+    )
+    try:
+        resolved_dq_min_symbols = int(raw_dq_min_symbols)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"MDP_DQ_MIN_SYMBOLS must be an integer, got {raw_dq_min_symbols!r}"
+        ) from exc
+    if resolved_dq_min_symbols < 0:
+        raise ConfigError("MDP_DQ_MIN_SYMBOLS must be >= 0")
+
+    resolved_dq_as_of = _parse_iso_date("MDP_DQ_AS_OF", dq_as_of or _env("MDP_DQ_AS_OF"))
+    dq_history_path = _resolve_path(
+        dq_history_path or _env("MDP_DQ_HISTORY_PATH"),
+        run_root / "data_quality" / "history.jsonl",
+    )
+
     return Settings(
         repo_root=REPO_ROOT,
         dbt_dir=dbt_dir,
@@ -281,6 +358,13 @@ def load_settings(
             if backfill_resume is not None
             else _env_bool("MDP_BACKFILL_RESUME", True)
         ),
+        dq_enabled=(dq_enabled if dq_enabled is not None else _env_bool("MDP_DQ_ENABLED", True)),
+        dq_fail_on=resolved_dq_fail_on,
+        dq_max_age_days=resolved_dq_max_age,
+        dq_as_of=resolved_dq_as_of,
+        dq_min_fact_rows=resolved_dq_min_fact,
+        dq_min_symbols=resolved_dq_min_symbols,
+        dq_history_path=dq_history_path,
         dbt_command=dbt_command,
         log_format=resolved_log_format,
     )
