@@ -36,6 +36,9 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["ingestion"]
+
 [tool.pytest.ini_options]
 minversion = "8.0"
 addopts = "-q"
