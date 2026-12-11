@@ -3,7 +3,7 @@ SHELL := /bin/bash
 
 DBT_DIR := transforms/market_data_dbt
 
-.PHONY: check fmt fmt-check lint test test-integration dbt-build dbt-build-full dbt-seed dbt-clean run run-offline run-full backfill plan dq
+.PHONY: check fmt fmt-check lint test test-integration dbt-build dbt-build-full dbt-seed dbt-clean run run-offline run-full resume recovery-status backfill plan dq
 
 check: fmt-check lint test dbt-build
 
@@ -47,6 +47,17 @@ run-offline:
 # Rebuild incremental models from scratch instead of applying the watermark.
 run-full:
 	MDP_FULL_REFRESH=1 uv run python -m orchestration
+
+# Resume an interrupted run from its checkpoint. Usage: make resume RUN_ID=<id>
+RUN_ID ?=
+resume:
+	@test -n "$(RUN_ID)" || { echo "RUN_ID=<run id> is required (see run/*/summary.json)" >&2; exit 2; }
+	uv run python -m orchestration --resume --run-id $(RUN_ID)
+
+# Inspect the checkpoint for a run. Usage: make recovery-status RUN_ID=<id>
+recovery-status:
+	@test -n "$(RUN_ID)" || { echo "RUN_ID=<run id> is required (see run/*/summary.json)" >&2; exit 2; }
+	uv run python -m orchestration --recovery-status --run-id $(RUN_ID)
 
 # Historical backfill through the same dbt models (auto full-refresh).
 # Usage: make backfill START=2024-01-01 END=2024-03-31 [SYMBOLS=AAPL,MSFT] [CHUNK_DAYS=7]

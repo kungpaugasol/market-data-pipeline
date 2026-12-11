@@ -27,6 +27,15 @@ ENV_KEYS = (
     "MDP_DQ_MIN_FACT_ROWS",
     "MDP_DQ_MIN_SYMBOLS",
     "MDP_DQ_HISTORY_PATH",
+    "MDP_RECOVERY_ENABLED",
+    "MDP_RESUME",
+    "MDP_CHECKPOINT_PATH",
+    "MDP_DEAD_LETTER_PATH",
+    "MDP_RETRY_MAX_ATTEMPTS",
+    "MDP_RETRY_INITIAL_BACKOFF",
+    "MDP_RETRY_MAX_BACKOFF",
+    "MDP_RETRY_MULTIPLIER",
+    "MDP_FAIL_ON_QUARANTINE",
     "MDP_SYMBOLS",
     "MDP_TARGET_DATE",
     "MDP_BRONZE_ROOT",
@@ -106,6 +115,15 @@ def test_load_settings_defaults():
     assert settings.dq_min_symbols == 1
     assert settings.dq_history_path.name == "history.jsonl"
     assert settings.dq_history_path.parent.name == "data_quality"
+    assert settings.recovery_enabled is True
+    assert settings.resume is True
+    assert settings.retry_max_attempts == 3
+    assert settings.retry_initial_backoff == 1.0
+    assert settings.retry_max_backoff == 30.0
+    assert settings.retry_multiplier == 2.0
+    assert settings.fail_on_quarantine is True
+    assert settings.checkpoint_path == settings.run_dir / "checkpoint.json"
+    assert settings.dead_letter_path == settings.run_dir / "dead_letter.jsonl"
 
 
 def test_load_settings_env_overrides(monkeypatch):
@@ -120,6 +138,15 @@ def test_load_settings_env_overrides(monkeypatch):
     monkeypatch.setenv("MDP_DQ_MIN_SYMBOLS", "2")
     monkeypatch.setenv("MDP_DQ_AS_OF", "2024-01-08")
     monkeypatch.setenv("MDP_DQ_ENABLED", "0")
+    monkeypatch.setenv("MDP_RECOVERY_ENABLED", "0")
+    monkeypatch.setenv("MDP_RESUME", "0")
+    monkeypatch.setenv("MDP_RETRY_MAX_ATTEMPTS", "5")
+    monkeypatch.setenv("MDP_RETRY_INITIAL_BACKOFF", "0.5")
+    monkeypatch.setenv("MDP_RETRY_MAX_BACKOFF", "4.0")
+    monkeypatch.setenv("MDP_RETRY_MULTIPLIER", "1.5")
+    monkeypatch.setenv("MDP_FAIL_ON_QUARANTINE", "0")
+    monkeypatch.setenv("MDP_CHECKPOINT_PATH", "run/checkpoint.json")
+    monkeypatch.setenv("MDP_DEAD_LETTER_PATH", "run/dead_letter.jsonl")
     monkeypatch.setenv("MDP_RUN_ID", "unit-run")
 
     settings = load_settings()
@@ -136,6 +163,15 @@ def test_load_settings_env_overrides(monkeypatch):
     assert settings.dq_as_of == "2024-01-08"
     assert settings.dq_min_fact_rows == 10
     assert settings.dq_min_symbols == 2
+    assert settings.recovery_enabled is False
+    assert settings.resume is False
+    assert settings.retry_max_attempts == 5
+    assert settings.retry_initial_backoff == 0.5
+    assert settings.retry_max_backoff == 4.0
+    assert settings.retry_multiplier == 1.5
+    assert settings.fail_on_quarantine is False
+    assert settings.checkpoint_path.name == "checkpoint.json"
+    assert settings.dead_letter_path.name == "dead_letter.jsonl"
 
 
 def test_load_settings_rejects_bad_source(monkeypatch):
@@ -162,6 +198,24 @@ def test_load_settings_rejects_bad_dq_options(monkeypatch):
         load_settings()
     monkeypatch.setenv("MDP_DQ_MIN_SYMBOLS", "1")
     monkeypatch.setenv("MDP_DQ_AS_OF", "not-a-date")
+    with pytest.raises(ConfigError):
+        load_settings()
+
+
+def test_load_settings_rejects_bad_recovery_options(monkeypatch):
+    monkeypatch.setenv("MDP_RETRY_MAX_ATTEMPTS", "0")
+    with pytest.raises(ConfigError):
+        load_settings()
+    monkeypatch.setenv("MDP_RETRY_MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("MDP_RETRY_INITIAL_BACKOFF", "-1")
+    with pytest.raises(ConfigError):
+        load_settings()
+    monkeypatch.setenv("MDP_RETRY_INITIAL_BACKOFF", "10")
+    monkeypatch.setenv("MDP_RETRY_MAX_BACKOFF", "5")
+    with pytest.raises(ConfigError, match="MAX_BACKOFF"):
+        load_settings()
+    monkeypatch.setenv("MDP_RETRY_MAX_BACKOFF", "30")
+    monkeypatch.setenv("MDP_RETRY_MULTIPLIER", "0.5")
     with pytest.raises(ConfigError):
         load_settings()
 

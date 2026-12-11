@@ -106,6 +106,9 @@ def task_ingest(ctx: TaskContext) -> TaskResult:
     os.environ["BRONZE_ROOT"] = str(settings.bronze_root)
     os.environ["UNIVERSE_PATH"] = str(settings.universe_path)
 
+    recovery = ctx.recovery
+    fail_on_quarantine = recovery.fail_on_quarantine if recovery else False
+
     if settings.backfill_enabled:
         from ingestion.backfill import BackfillRequest, BackfillRunner, resolve_symbols
 
@@ -122,6 +125,11 @@ def task_ingest(ctx: TaskContext) -> TaskResult:
             state_path=state_path,
             resume=settings.backfill_resume,
             strict=settings.ingest_strict,
+            checkpoint=recovery.checkpoint if recovery else None,
+            dead_letter=recovery.dead_letter if recovery else None,
+            retry_policy=recovery.retry_policy if recovery else None,
+            fail_on_quarantine=fail_on_quarantine,
+            emit=ctx.logger.emit,
         )
         summary = runner.run()
         report_path = summary.write_json(ctx.run_dir / "backfill_summary.json")
@@ -129,22 +137,34 @@ def task_ingest(ctx: TaskContext) -> TaskResult:
             raise TaskError(
                 f"backfill failed for {summary.failed_chunks} chunk(s); report={report_path}"
             )
+        if summary.quarantined_chunks and fail_on_quarantine:
+            raise TaskError(
+                f"backfill quarantined {summary.quarantined_records} record(s) "
+                f"across {summary.quarantined_chunks} chunk(s); report={report_path}"
+            )
         return TaskResult.succeeded(
             f"backfill {request.start}..{request.end}: "
             f"{summary.completed_chunks} completed, {summary.skipped_chunks} skipped, "
+            f"{summary.quarantined_chunks} quarantined, "
             f"{summary.rows_written} rows; report={report_path}"
         )
 
-    from ingestion.bronze.daily_ohlcv import run_daily_ingestion
+    from ingestion.bronze.daily_ohlcv import IngestionError, run_daily_ingestion
 
-    result = run_daily_ingestion(
-        target_date=settings.target_date,
-        symbols=list(settings.symbols) if settings.symbols else None,
-        strict=settings.ingest_strict,
-    )
+    try:
+        result = run_daily_ingestion(
+            target_date=settings.target_date,
+            symbols=list(settings.symbols) if settings.symbols else None,
+            strict=settings.ingest_strict,
+            recovery=recovery,
+            emit=ctx.logger.emit,
+        )
+    except IngestionError as exc:
+        raise TaskError(str(exc)) from exc
     return TaskResult.succeeded(
         f"ingested {result.succeeded}/{result.requested} symbols "
-        f"run_id={result.run_id} failed={result.failed}"
+        f"run_id={result.run_id} failed={result.failed} "
+        f"quarantined={result.quarantined}"
     )
 
 

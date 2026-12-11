@@ -62,7 +62,16 @@ data_quality/
   config.py                    DQ thresholds and gate policy (`MDP_DQ_*`)
   models.py                    CheckResult / QualityReport typed result objects
   __main__.py                  CLI (`python -m data_quality`)
+recovery/
+  checkpoint.py                Atomic task/partition checkpoints + fingerprint resume
+  retry.py                     Transient-failure classification + backoff policy
+  deadletter.py                Durable JSONL dead-letter / quarantine queue
+  executor.py                  Partition executor: checkpoint + retry + quarantine
+  context.py                   Recovery handles passed into orchestrated tasks
 tests/                         pytest suite (unit + tests/integration end-to-end)
+tests/test_recovery.py         Retry/checkpoint/dead-letter unit coverage
+tests/test_crash_resume.py     Crash-mid-task resume, no loss/duplication
+tests/test_partition_recovery.py  Crash/quarantine resume at partition scope
 docs/                          Scaffolded documentation directory
 infra/                         Scaffolded infrastructure directory
 .github/workflows/ci.yml       CI workflow: make check + integration job
@@ -120,8 +129,10 @@ CLI flags (`--raw-source`, `--symbols`, `--date`, `--skip-ingest`,
 `--backfill-state-dir`, `--backfill-resume`, `--full-refresh`,
 `--incremental-lookback-days`, `--dq-enabled`, `--dq-fail-on`,
 `--dq-max-age-days`, `--dq-as-of`, `--dq-min-fact-rows`, `--dq-min-symbols`,
-`--dq-history-path`, `--run-id`, `--log-format`) override the
-environment.
+`--dq-history-path`, `--recovery-enabled`, `--resume`, `--checkpoint-path`,
+`--dead-letter-path`, `--retry-max-attempts`, `--retry-initial-backoff`,
+`--retry-max-backoff`, `--retry-multiplier`, `--fail-on-quarantine`,
+`--recovery-status`, `--run-id`, `--log-format`) override the environment.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -144,6 +155,15 @@ environment.
 | `MDP_DQ_MIN_FACT_ROWS` | `1` | Minimum `fct_daily_ohlcv` row count |
 | `MDP_DQ_MIN_SYMBOLS` | `1` | Minimum `dim_symbol` row count |
 | `MDP_DQ_HISTORY_PATH` | `run/data_quality/history.jsonl` | Append-only quality trend log |
+| `MDP_RECOVERY_ENABLED` | `1` | Task/partition checkpoints, resume, retries, and quarantine |
+| `MDP_RESUME` | `1` | Resume a run from its checkpoint instead of starting fresh |
+| `MDP_CHECKPOINT_PATH` | `<run_dir>/checkpoint.json` | Atomic task/partition checkpoint ledger |
+| `MDP_DEAD_LETTER_PATH` | `<run_dir>/dead_letter.jsonl` | Append-only poison-record quarantine ledger |
+| `MDP_RETRY_MAX_ATTEMPTS` | `3` | Max attempts per task **and** per partition |
+| `MDP_RETRY_INITIAL_BACKOFF` | `1.0` | First retry delay in seconds |
+| `MDP_RETRY_MAX_BACKOFF` | `30.0` | Retry delay cap in seconds |
+| `MDP_RETRY_MULTIPLIER` | `2.0` | Exponential backoff multiplier |
+| `MDP_FAIL_ON_QUARANTINE` | `1` | Fail the run when records are quarantined (0 = continue) |
 | `MDP_BRONZE_ROOT` | `data/bronze` | Bronze Parquet root (also honors `BRONZE_ROOT`) |
 | `MDP_UNIVERSE_PATH` | `ingestion/universe/equities_universe.csv` | Universe CSV (also honors `UNIVERSE_PATH`) |
 | `MDP_DBT_DIR` | `transforms/market_data_dbt` | dbt project directory |
@@ -193,6 +213,141 @@ $ echo $?
 `(symbol, Date)` keeping the latest `ingestion_ts`, and dbt rebuilds relations
 deterministically — a second `make run` leaves `fct_daily_ohlcv` at the same 20
 rows.
+
+## Failure Recovery & Operations
+
+The pipeline is designed for at-least-once execution with idempotent sinks: a
+crash can force a task or partition to be replayed, but it can never lose data
+or leave duplicate rows at the modeled grain.
+
+### Recovery layers
+
+| Layer | Ledger | Unit | Resume behavior |
+| --- | --- | --- | --- |
+| Orchestrator task checkpoint | `run/<run_id>/checkpoint.json` | task | Tasks with a matching config fingerprint and `succeeded`/`skipped` status are not re-run. |
+| Ingestion partition checkpoint | same checkpoint (`tasks.ingest.partitions`) | symbol / backfill chunk+symbol | Succeeded partitions are skipped; a `running` partition from a crash is retried. |
+| Backfill ledger | `run/backfill/<fingerprint>.json` | date chunk | Completed chunks are skipped before any symbol work starts. |
+| Dead-letter queue | `run/<run_id>/dead_letter.jsonl` | poison record | Failed records are captured with task, partition, error, attempts, and payload. |
+
+A task checkpoint stores a fingerprint of the resolved run configuration **and**
+its upstream task results. If configuration changes, or the checkpoint is
+corrupt/mismatched, the old file is archived (`<path>.<reason>.<ts>.bak`) and the
+run starts clean rather than resuming against stale inputs. The checkpoint is
+written with `fsync` + atomic `os.replace`, so a crash mid-write cannot corrupt
+it.
+
+### Retry and dead-letter semantics
+
+- Only **transient** failures are retried: timeouts, connection resets/refusals,
+  HTTP 429/5xx, rate limits, and database lock contention. Deterministic
+  failures (bad config, validation errors, failing dbt tests) fail immediately.
+- Each task and each ingestion partition gets up to `MDP_RETRY_MAX_ATTEMPTS`
+  attempts with exponential backoff (`initial * multiplier^(n-1)`, capped at
+  `max`).
+- After retries are exhausted, a partition failure is written to the dead-letter
+  ledger and the checkpoint marks it `quarantined`. No record is dropped without
+  a durable entry. Remaining partitions are still processed; backfill `--strict`
+  stops at the first failed chunk.
+- `MDP_FAIL_ON_QUARANTINE=1` (default) fails the task after the dead-letter entry
+  is written, so downstream marts never silently run on incomplete data. Set it
+  to `0` to quarantine-and-continue, then replay deliberately.
+- Task-level failures are recorded in `tasks/<task>.json` and emitted as a
+  structured `task_failure` event with `task`, `error`, `attempts`,
+  `retryable`, and `recovery_action`.
+
+### Structured recovery events
+
+Every recovery decision is logged to `pipeline.log` and stdout:
+
+| Event | Meaning |
+| --- | --- |
+| `recovery_checkpoint_loaded` | A matching checkpoint was found and resume is active. |
+| `recovery_checkpoint_discarded` | Checkpoint was corrupt/mismatched; `reason` says why. |
+| `task_resume_skipped` | Task skipped because it already completed with the same fingerprint. |
+| `task_retry` | Transient task failure; includes `attempt`, `max_attempts`, `backoff_s`. |
+| `task_failure` | Task failed permanently; includes `error` and `recovery_action=abort`. |
+| `partition_resume_skipped` | Partition skipped from the checkpoint. |
+| `partition_retry` | Transient partition failure with attempt and backoff. |
+| `partition_quarantined` | Record written to the dead-letter ledger; includes `record_id`. |
+
+Example:
+
+```json
+{"event":"task_retry","task":"ingest","attempt":1,"max_attempts":3,"error":"ConnectionError: reset by peer","backoff_s":1.0,"recovery_action":"retry"}
+{"event":"partition_quarantined","task":"ingest","partition":"dt=2024-01-02/symbol=BAD","attempts":3,"retryable":true,"dead_letter":"run/.../dead_letter.jsonl","record_id":"...","recovery_action":"quarantined"}
+```
+
+### Runbook: recover an interrupted run
+
+1. Find the run id and status:
+
+   ```bash
+   jq -r '.status, .run_id' run/*/summary.json
+   make recovery-status RUN_ID=<run_id>
+   ```
+
+2. Inspect the failed task and checkpoint. `tasks/<task>.json` has the captured
+   error; `checkpoint.json` shows `running`/`failed`/`quarantined` partitions.
+
+3. Fix the root cause (credentials, network, upstream outage, bad source file).
+
+4. Resume the same run. Reusing the run id is required so the checkpoint is
+   found; completed tasks/partitions are skipped and only unfinished work runs:
+
+   ```bash
+   make resume RUN_ID=<run_id>
+   # equivalent:
+   uv run python -m orchestration --resume --run-id <run_id>
+   ```
+
+5. If records were quarantined, inspect them before replay:
+
+   ```bash
+   jq . run/<run_id>/dead_letter.jsonl
+   ```
+
+   Each entry contains the `task`, `partition`, `error`, `retryable`, `attempts`,
+   and a bounded `payload`. After fixing the data/code, replay by resuming with
+   the same run id (quarantined partitions are retried) or start a fresh run
+   with `--no-resume` / a new run id.
+
+6. Verify no loss or duplication. The modeled grains are intentionally
+   idempotent, so this should return zero duplicate keys:
+
+   ```sql
+   select count(*) from (
+     select symbol_key, date_key, count(*) n
+     from fct_daily_ohlcv group by 1, 2 having n > 1
+   );
+   ```
+
+   Also compare `summary.json.recovery.dead_letter_count` to the rows you
+   intentionally quarantined.
+
+### Resetting recovery state
+
+- Start over for the same run id:
+  `uv run python -m orchestration --no-resume --run-id <run_id>`. The old
+  checkpoint is archived automatically.
+- Force a full data rebuild: `make run-full` (dbt full refresh) or a new run id.
+- To quarantine-and-continue instead of failing:
+  `MDP_FAIL_ON_QUARANTINE=0 make run`.
+
+### Guarantees and limits
+
+- **At-least-once execution, idempotent sinks.** Ingestion upserts by
+  `(symbol, Date)`; dbt incrementals merge on model keys. A crash between a
+  write and its checkpoint causes a replay, not a duplicate.
+- **Single writer per run id.** The checkpoint is not a distributed lock; do not
+  run two processes with the same `MDP_RUN_ID` concurrently. Use a new run id
+  for each scheduled batch; reuse an id only to resume an interrupted attempt.
+  If upstream data changed for an existing id, pass `--no-resume` or use a new
+  id.
+- **Fingerprint-scoped resume.** Changing source mode, symbols, date range,
+  warehouse paths, or quality thresholds invalidates the checkpoint on purpose.
+- **Config-only recoverability.** If `MDP_CHECKPOINT_PATH` or
+  `MDP_DEAD_LETTER_PATH` point at ephemeral storage, resume guarantees are only
+  as durable as that storage.
 
 ## Manual Ingestion
 
@@ -417,6 +572,12 @@ make check
 `tests/test_data_quality.py` covers passing and failing paths for every check
 type, the configurable gate policy, and report/history persistence.
 
+`tests/test_recovery.py`, `tests/test_crash_resume.py`, and
+`tests/test_partition_recovery.py` cover retry classification/backoff, atomic
+checkpoint round-trips and corruption recovery, dead-letter persistence, a
+crash after a write but before its checkpoint, and clean resume with no data
+loss or duplication at both task and partition scope.
+
 ### Integration tests
 
 `make test-integration` runs the end-to-end suite in `tests/integration/`. It
@@ -436,5 +597,5 @@ Key dbt tests enforced on every build:
 
 ## Status
 
-- **Implemented**: Bronze Parquet ingestion (`ingestion/`), chunked/resumable historical backfill (`ingestion/backfill.py`), watermark-driven incremental dbt models with full-refresh support, a reusable DuckDB incremental loader (`ingestion/incremental.py`), DuckDB dbt star schema (`transforms/market_data_dbt/`), orchestrator with explicit DAG + structured logging (`orchestration/`), post-pipeline data-quality checks with JSON/history reports (`data_quality/`), unit, dbt, and end-to-end integration tests (`tests/integration/`), and GitHub Actions CI (`.github/workflows/ci.yml`).
+- **Implemented**: Bronze Parquet ingestion (`ingestion/`), chunked/resumable historical backfill (`ingestion/backfill.py`), watermark-driven incremental dbt models with full-refresh support, a reusable DuckDB incremental loader (`ingestion/incremental.py`), DuckDB dbt star schema (`transforms/market_data_dbt/`), orchestrator with explicit DAG + structured logging and failure recovery (`orchestration/`, `recovery/`), post-pipeline data-quality checks with JSON/history reports (`data_quality/`), unit, crash-resume, dbt, and end-to-end integration tests (`tests/`, `tests/integration/`), and GitHub Actions CI (`.github/workflows/ci.yml`).
 - **Scaffolded**: `infra/` and `docs/` (currently placeholder directories).

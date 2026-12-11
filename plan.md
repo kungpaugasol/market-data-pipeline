@@ -74,6 +74,15 @@ Dependencies: P1→P2; P3,P4 after P2; P5 after P4; P8 before P11; P9 before P11
 | DQ2 | Orchestration `dq_check` task, settings, flags, Makefile target | `orchestration/{config,tasks,__main__}.py`, `Makefile`, `pyproject.toml` | `make check` |
 | DQ3 | Docs, sample artifacts, pass/fail unit + integration coverage | `README.md`, `docs/data_quality_*`, `tests/test_data_quality.py`, `tests/integration/test_pipeline_e2e.py` | `make check` |
 
+## Failure recovery extension
+
+| ID | Purpose | Owned files | Verify |
+|----|---------|-------------|--------|
+| FR1 | Recovery primitives: backoff retry, atomic checkpoints, dead-letter, partition executor | `recovery/**` | `uv run pytest tests/test_recovery.py` |
+| FR2 | Task checkpoint/resume + retry + structured recovery events | `orchestration/**` | `uv run pytest tests/test_crash_resume.py` |
+| FR3 | Partition checkpoint/quarantine in live + backfill ingestion | `ingestion/**` | `uv run pytest tests/test_partition_recovery.py` |
+| FR4 | Ops runbook, config keys, CLI flags, Make targets | `README.md`, `Makefile` | `make check` |
+
 ## Risks
 - P1 must resolve `dbt-duckdb` + pandas pins on 3.12; verify before any model work.
 - Seed is synthetic — label clearly so it can't mask ingestion bugs.

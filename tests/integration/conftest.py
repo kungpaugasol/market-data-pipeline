@@ -46,6 +46,15 @@ ENV_KEYS = (
     "MDP_DQ_MIN_FACT_ROWS",
     "MDP_DQ_MIN_SYMBOLS",
     "MDP_DQ_HISTORY_PATH",
+    "MDP_RECOVERY_ENABLED",
+    "MDP_RESUME",
+    "MDP_CHECKPOINT_PATH",
+    "MDP_DEAD_LETTER_PATH",
+    "MDP_RETRY_MAX_ATTEMPTS",
+    "MDP_RETRY_INITIAL_BACKOFF",
+    "MDP_RETRY_MAX_BACKOFF",
+    "MDP_RETRY_MULTIPLIER",
+    "MDP_FAIL_ON_QUARANTINE",
     "MDP_BRONZE_ROOT",
     "MDP_DUCKDB_PATH",
     "MDP_RUN_ROOT",
@@ -74,6 +83,7 @@ class Harness:
 
     def __init__(self, workspace: Workspace) -> None:
         self.workspace = workspace
+        self.run_count = 0
         self.settings: Settings = load_settings(
             raw_source="parquet",
             skip_ingest=True,
@@ -131,6 +141,14 @@ class Harness:
         return paths
 
     def run(self) -> int:
+        # Each invocation is a distinct scheduled run, so it gets its own
+        # checkpoint. Re-running the *same* id is reserved for crash resume.
+        self.run_count += 1
+        self.settings = load_settings(
+            raw_source="parquet",
+            skip_ingest=True,
+            run_id=f"{self.workspace.run_id}-{self.run_count}",
+        )
         return run_pipeline(self.settings)
 
     @property

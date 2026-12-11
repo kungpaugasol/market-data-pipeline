@@ -21,7 +21,7 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["ingestion", "orchestration", "data_quality"]
+packages = ["ingestion", "orchestration", "data_quality", "recovery"]
 
 [dependency-groups]
 dev = [
@@ -37,7 +37,7 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["ingestion", "orchestration", "data_quality"]
+known-first-party = ["ingestion", "orchestration", "data_quality", "recovery"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"

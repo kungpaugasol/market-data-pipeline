@@ -26,7 +26,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -42,6 +42,13 @@ from ingestion.bronze.daily_ohlcv import (
 from ingestion.common.config import BACKFILL_STATE_ROOT, BRONZE_ROOT, UNIVERSE_PATH
 from ingestion.common.logging_config import configure_logging
 from ingestion.universe.loader import get_active_universe
+from recovery import (
+    NO_RETRY,
+    CheckpointStore,
+    DeadLetterQueue,
+    RetryPolicy,
+    execute_partition,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +140,7 @@ class ChunkReport:
     rows: int = 0
     succeeded_symbols: int = 0
     failed_symbols: list[str] = field(default_factory=list)
+    quarantined_symbols: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     duration_ms: float = 0.0
 
@@ -151,6 +159,8 @@ class BackfillSummary:
     completed_chunks: int = 0
     skipped_chunks: int = 0
     failed_chunks: int = 0
+    quarantined_chunks: int = 0
+    quarantined_records: int = 0
     rows_written: int = 0
     duration_ms: float = 0.0
     chunks: list[ChunkReport] = field(default_factory=list)
@@ -162,7 +172,11 @@ class BackfillSummary:
     @property
     def complete(self) -> bool:
         finished = self.completed_chunks + self.skipped_chunks
-        return self.failed_chunks == 0 and finished == self.total_chunks
+        return (
+            self.failed_chunks == 0
+            and self.quarantined_chunks == 0
+            and finished == self.total_chunks
+        )
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -174,6 +188,8 @@ class BackfillSummary:
             "completed_chunks": self.completed_chunks,
             "skipped_chunks": self.skipped_chunks,
             "failed_chunks": self.failed_chunks,
+            "quarantined_chunks": self.quarantined_chunks,
+            "quarantined_records": self.quarantined_records,
             "rows_written": self.rows_written,
             "duration_ms": self.duration_ms,
             "request": self.request.as_dict(),
@@ -256,6 +272,11 @@ class BackfillRunner:
         strict: bool = False,
         fetch_fn: FetchFn = fetch_daily_ohlcv,
         run_id: str | None = None,
+        checkpoint: CheckpointStore | None = None,
+        dead_letter: DeadLetterQueue | None = None,
+        retry_policy: RetryPolicy | None = None,
+        fail_on_quarantine: bool = True,
+        emit: Callable[..., None] | None = None,
     ) -> None:
         self.request = request
         self.bronze_root = Path(bronze_root) if bronze_root is not None else BRONZE_ROOT
@@ -263,6 +284,11 @@ class BackfillRunner:
         self.strict = strict
         self.fetch_fn = fetch_fn
         self.run_id = run_id or f"backfill-{request.fingerprint()}"
+        self.checkpoint = checkpoint
+        self.dead_letter = dead_letter
+        self.retry_policy = retry_policy or RetryPolicy()
+        self.fail_on_quarantine = fail_on_quarantine
+        self.emit = emit
         default_state = BACKFILL_STATE_ROOT / f"{request.fingerprint()}.json"
         self.state = BackfillState(state_path or default_state, request)
         if resume:
@@ -325,6 +351,20 @@ class BackfillRunner:
                 if self.strict:
                     logger.error("Strict backfill stopping at first failed chunk")
                     break
+            elif report.status == "quarantined":
+                summary.quarantined_chunks += 1
+                summary.quarantined_records += len(report.quarantined_symbols)
+                logger.error(
+                    "Backfill progress %d/%d %s..%s: QUARANTINED %s (dead-letter=%s)",
+                    index,
+                    len(chunks),
+                    chunk_start,
+                    chunk_end,
+                    report.quarantined_symbols,
+                    self.dead_letter.path if self.dead_letter else None,
+                )
+                if self.strict or self.fail_on_quarantine:
+                    break
             else:
                 summary.completed_chunks += 1
                 summary.rows_written += report.rows
@@ -355,18 +395,35 @@ class BackfillRunner:
         ingestion_ts = pd.Timestamp.now("UTC")
 
         for symbol in self.request.symbols:
+            partition = f"{chunk_start.isoformat()}..{chunk_end.isoformat()}/symbol={symbol}"
             try:
-                rows = ingest_symbol(
-                    symbol,
+                outcome = execute_partition(
+                    partition,
+                    lambda symbol=symbol: ingest_symbol(
+                        symbol,
+                        run_id=self.run_id,
+                        ingestion_ts=ingestion_ts,
+                        start=chunk_start,
+                        end=chunk_end,
+                        bronze_root=self.bronze_root,
+                        fetch_fn=self.fetch_fn,
+                        retry_policy=NO_RETRY,
+                    ),
+                    task="ingest",
                     run_id=self.run_id,
-                    ingestion_ts=ingestion_ts,
-                    start=chunk_start,
-                    end=chunk_end,
-                    bronze_root=self.bronze_root,
-                    fetch_fn=self.fetch_fn,
+                    checkpoint=self.checkpoint,
+                    dead_letter=self.dead_letter,
+                    policy=self.retry_policy,
+                    payload={
+                        "symbol": symbol,
+                        "start": chunk_start.isoformat(),
+                        "end": chunk_end.isoformat(),
+                        "mode": "backfill",
+                        "request": self.request.fingerprint(),
+                    },
+                    emit=self.emit,
+                    resume=self.resume,
                 )
-                report.rows += rows
-                report.succeeded_symbols += 1
             except Exception as exc:  # keep other symbols/chunks moving unless strict
                 report.failed_symbols.append(symbol)
                 report.errors.append(f"{symbol}: {type(exc).__name__}: {exc}")
@@ -377,22 +434,36 @@ class BackfillRunner:
                     symbol,
                     exc,
                 )
+                continue
+
+            if outcome.status == "quarantined":
+                report.quarantined_symbols.append(symbol)
+                report.errors.append(f"{symbol}: quarantined (see dead-letter ledger)")
+                continue
+            if outcome.status == "skipped":
+                report.succeeded_symbols += 1
+                continue
+            report.rows += int(outcome.value or 0)
+            report.succeeded_symbols += 1
 
         report.duration_ms = round((time.perf_counter() - started) * 1000, 2)
         if report.failed_symbols:
             report.status = "failed"
+        elif report.quarantined_symbols:
+            report.status = "quarantined"
         return report
 
     def _log_summary(self, summary: BackfillSummary) -> None:
         logger.info(
             "Backfill summary: status=%s complete=%s chunks=%d completed=%d skipped=%d "
-            "failed=%d rows_written=%d duration_ms=%s state=%s",
+            "failed=%d quarantined=%d rows_written=%d duration_ms=%s state=%s",
             summary.status,
             summary.complete,
             summary.total_chunks,
             summary.completed_chunks,
             summary.skipped_chunks,
             summary.failed_chunks,
+            summary.quarantined_chunks,
             summary.rows_written,
             summary.duration_ms,
             summary.state_path,

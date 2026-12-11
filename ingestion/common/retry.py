@@ -1,15 +1,24 @@
 from collections.abc import Callable
 from typing import Any
 
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from recovery.retry import RetryPolicy, retry_call
 
-
-@retry(
-    retry=retry_if_exception_type(Exception),
-    stop=stop_after_attempt(4),
-    wait=wait_exponential(multiplier=1, min=2, max=30),
-    reraise=True,
+DEFAULT_FETCH_POLICY = RetryPolicy(
+    max_attempts=4,
+    initial_backoff=2.0,
+    max_backoff=30.0,
+    multiplier=2.0,
 )
-def fetch_with_backoff(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """Call fn with exponential backoff retries on failure."""
-    return fn(*args, **kwargs)
+
+
+def fetch_with_backoff(
+    fn: Callable[..., Any],
+    *args: Any,
+    policy: RetryPolicy | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Call ``fn`` with exponential backoff on transient failures."""
+    return retry_call(
+        lambda: fn(*args, **kwargs),
+        policy=policy or DEFAULT_FETCH_POLICY,
+    )

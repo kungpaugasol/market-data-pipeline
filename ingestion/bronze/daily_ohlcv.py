@@ -15,6 +15,7 @@ from ingestion.common.logging_config import configure_logging
 from ingestion.common.notifications import notify_slack
 from ingestion.common.retry import fetch_with_backoff
 from ingestion.universe.loader import get_active_universe
+from recovery import NO_RETRY, RecoveryContext, RetryPolicy, execute_partition
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,8 @@ class IngestionResult:
     requested: int
     succeeded: int
     failed: list[str] = field(default_factory=list)
+    quarantined: list[str] = field(default_factory=list)
+    rows_written: int = 0
     target_date: str | None = None
 
     def as_dict(self) -> dict[str, object]:
@@ -41,6 +44,8 @@ class IngestionResult:
             "requested": self.requested,
             "succeeded": self.succeeded,
             "failed": self.failed,
+            "quarantined": self.quarantined,
+            "rows_written": self.rows_written,
             "target_date": self.target_date,
         }
 
@@ -129,14 +134,24 @@ def ingest_symbol(
     end: date | str | None = None,
     bronze_root: Path | None = None,
     fetch_fn: FetchFn = fetch_daily_ohlcv,
+    retry_policy: RetryPolicy | None = None,
 ) -> int:
     """Fetch, validate, and upsert one symbol; return rows written.
 
     Shared by the live/incremental path (``run_daily_ingestion``) and the
     historical backfill runner so both use identical fetch, validation, and
-    partition-upsert logic.
+    partition-upsert logic. Pass ``NO_RETRY`` when an outer executor already
+    owns retries, so a failure is not retried twice.
     """
-    df = fetch_with_backoff(fetch_fn, symbol, run_id, ingestion_ts, start=start, end=end)
+    df = fetch_with_backoff(
+        fetch_fn,
+        symbol,
+        run_id,
+        ingestion_ts,
+        start=start,
+        end=end,
+        policy=retry_policy,
+    )
     if df is None or df.empty:
         return 0
     df = daily_ohlcv_schema.validate(df, lazy=True)
@@ -152,48 +167,97 @@ def run_daily_ingestion(
     bronze_root: Path | None = None,
     run_id: str | None = None,
     ingestion_ts: pd.Timestamp | None = None,
+    recovery: RecoveryContext | None = None,
+    emit: Callable[..., None] | None = None,
 ) -> IngestionResult:
     run_id = run_id or str(uuid.uuid4())
     ingestion_ts = ingestion_ts if ingestion_ts is not None else pd.Timestamp.now("UTC")
     universe = symbols if symbols else get_active_universe()
 
     success_count = 0
+    rows_written = 0
     failed: list[str] = []
+    quarantined: list[str] = []
+
+    checkpoint = recovery.checkpoint if recovery else None
+    dead_letter = recovery.dead_letter if recovery else None
+    policy = recovery.retry_policy if recovery else None
+    resume = recovery.resume if recovery else True
 
     for symbol in universe:
+        partition = f"dt={target_date}/symbol={symbol}" if target_date else f"symbol={symbol}"
         try:
-            rows = ingest_symbol(
-                symbol,
+            outcome = execute_partition(
+                partition,
+                lambda symbol=symbol: ingest_symbol(
+                    symbol,
+                    run_id=run_id,
+                    ingestion_ts=ingestion_ts,
+                    target_date=target_date,
+                    bronze_root=bronze_root,
+                    fetch_fn=fetch_fn,
+                    retry_policy=NO_RETRY if recovery else None,
+                ),
+                task="ingest",
                 run_id=run_id,
-                ingestion_ts=ingestion_ts,
-                target_date=target_date,
-                bronze_root=bronze_root,
-                fetch_fn=fetch_fn,
+                checkpoint=checkpoint,
+                dead_letter=dead_letter,
+                policy=policy if recovery else NO_RETRY,
+                payload={
+                    "symbol": symbol,
+                    "target_date": target_date,
+                    "mode": "live",
+                },
+                emit=emit,
+                resume=resume,
             )
-            logger.info(f"Ingested {symbol}: {rows} rows [run_id={run_id}]")
-            success_count += 1
-        except Exception as e:
-            logger.error(f"Failed to ingest {symbol}: {e} [run_id={run_id}]")
+        except Exception as exc:  # no dead-letter store: surface as a failed symbol
+            logger.error("Failed to ingest %s: %s [run_id=%s]", symbol, exc, run_id)
             failed.append(symbol)
+            continue
+
+        if outcome.status == "quarantined":
+            quarantined.append(symbol)
+            continue
+        if outcome.status == "skipped":
+            success_count += 1
+            continue
+        rows = int(outcome.value or 0)
+        rows_written += rows
+        logger.info("Ingested %s: %s rows [run_id=%s]", symbol, rows, run_id)
+        success_count += 1
 
     result = IngestionResult(
         run_id=run_id,
         requested=len(universe),
         succeeded=success_count,
         failed=failed,
+        quarantined=quarantined,
+        rows_written=rows_written,
         target_date=target_date,
     )
-    summary = f"Daily ingestion complete: {success_count}/{len(universe)} symbols, run_id={run_id}"
+    summary = (
+        f"Daily ingestion complete: {success_count}/{len(universe)} symbols, "
+        f"rows={rows_written}, failed={len(failed)}, quarantined={len(quarantined)}, "
+        f"run_id={run_id}"
+    )
     logger.info(summary)
     if SLACK_WEBHOOK_URL:
         notify_slack(summary, webhook_url=SLACK_WEBHOOK_URL)
 
+    if strict and (failed or quarantined):
+        raise IngestionError(
+            f"strict ingestion failed for symbols {failed + quarantined} [run_id={run_id}]"
+        )
+    if recovery is not None and recovery.fail_on_quarantine and quarantined:
+        raise IngestionError(
+            f"quarantined {len(quarantined)} symbol(s) {quarantined}; "
+            f"see dead-letter ledger [run_id={run_id}]"
+        )
     if universe and success_count == 0:
         raise IngestionError(
             f"ingestion produced no data for {len(universe)} symbols [run_id={run_id}]"
         )
-    if strict and failed:
-        raise IngestionError(f"strict ingestion failed for symbols {failed} [run_id={run_id}]")
 
     return result
 

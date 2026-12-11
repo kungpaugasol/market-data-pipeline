@@ -22,6 +22,15 @@ launched from any working directory. No paths or credentials are hardcoded:
 ``MDP_DQ_MIN_FACT_ROWS`` int          (default: 1; minimum fact row count)
 ``MDP_DQ_MIN_SYMBOLS`` int            (default: 1; minimum symbol-dimension row count)
 ``MDP_DQ_HISTORY_PATH`` path          (default: repo ``run/data_quality/history.jsonl``)
+``MDP_RECOVERY_ENABLED`` 1 | 0        (default: 1; checkpoint/resume/retry/quarantine)
+``MDP_RESUME``       1 | 0            (default: 1; resume from the run checkpoint)
+``MDP_CHECKPOINT_PATH`` path          (default: ``<run_dir>/checkpoint.json``)
+``MDP_DEAD_LETTER_PATH`` path         (default: ``<run_dir>/dead_letter.jsonl``)
+``MDP_RETRY_MAX_ATTEMPTS`` int        (default: 3; per task/partition)
+``MDP_RETRY_INITIAL_BACKOFF`` float   (default: 1.0 seconds)
+``MDP_RETRY_MAX_BACKOFF`` float       (default: 30.0 seconds)
+``MDP_RETRY_MULTIPLIER`` float        (default: 2.0)
+``MDP_FAIL_ON_QUARANTINE`` 1 | 0      (default: 1; fail when poison records are quarantined)
 ``MDP_BRONZE_ROOT``  bronze parquet root (default: repo ``data/bronze``)
 ``MDP_UNIVERSE_PATH`` universe CSV (default: repo ``ingestion/universe/...``)
 ``MDP_DBT_DIR``      dbt project dir (default: repo ``transforms/market_data_dbt``)
@@ -89,6 +98,26 @@ def _parse_iso_date(name: str, raw: str | None) -> str | None:
         raise ConfigError(f"{name} must be a YYYY-MM-DD date, got {raw!r}") from exc
 
 
+def _parse_int(name: str, raw: object, minimum: int = 0) -> int:
+    try:
+        value = int(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} must be an integer, got {raw!r}") from exc
+    if value < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}")
+    return value
+
+
+def _parse_float(name: str, raw: object, minimum: float = 0.0) -> float:
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} must be a number, got {raw!r}") from exc
+    if value < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     """Resolved, immutable pipeline configuration."""
@@ -119,6 +148,15 @@ class Settings:
     dq_min_fact_rows: int
     dq_min_symbols: int
     dq_history_path: Path
+    recovery_enabled: bool
+    resume: bool
+    checkpoint_path: Path
+    dead_letter_path: Path
+    retry_max_attempts: int
+    retry_initial_backoff: float
+    retry_max_backoff: float
+    retry_multiplier: float
+    fail_on_quarantine: bool
     dbt_command: tuple[str, ...]
     log_format: str
 
@@ -178,13 +216,24 @@ class Settings:
             "dq_min_fact_rows": self.dq_min_fact_rows,
             "dq_min_symbols": self.dq_min_symbols,
             "dq_history_path": str(self.dq_history_path),
+            "recovery_enabled": self.recovery_enabled,
+            "resume": self.resume,
+            "checkpoint_path": str(self.checkpoint_path),
+            "dead_letter_path": str(self.dead_letter_path),
+            "retry_max_attempts": self.retry_max_attempts,
+            "retry_initial_backoff": self.retry_initial_backoff,
+            "retry_max_backoff": self.retry_max_backoff,
+            "retry_multiplier": self.retry_multiplier,
+            "fail_on_quarantine": self.fail_on_quarantine,
             "run_id": self.run_id,
             "log_format": self.log_format,
         }
 
 
 def _default_run_id() -> str:
-    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    # Microsecond precision prevents two back-to-back runs from sharing a
+    # checkpoint (which would incorrectly resume the second one).
+    return datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
 
 
 def load_settings(
@@ -207,6 +256,15 @@ def load_settings(
     dq_min_fact_rows: int | None = None,
     dq_min_symbols: int | None = None,
     dq_history_path: str | None = None,
+    recovery_enabled: bool | None = None,
+    resume: bool | None = None,
+    checkpoint_path: str | None = None,
+    dead_letter_path: str | None = None,
+    retry_max_attempts: int | None = None,
+    retry_initial_backoff: float | None = None,
+    retry_max_backoff: float | None = None,
+    retry_multiplier: float | None = None,
+    fail_on_quarantine: bool | None = None,
     run_id: str | None = None,
     log_format: str | None = None,
 ) -> Settings:
@@ -332,6 +390,42 @@ def load_settings(
         run_root / "data_quality" / "history.jsonl",
     )
 
+    run_dir = run_root / resolved_run_id
+    resolved_checkpoint_path = _resolve_path(
+        checkpoint_path or _env("MDP_CHECKPOINT_PATH"),
+        run_dir / "checkpoint.json",
+    )
+    resolved_dead_letter_path = _resolve_path(
+        dead_letter_path or _env("MDP_DEAD_LETTER_PATH"),
+        run_dir / "dead_letter.jsonl",
+    )
+    resolved_retry_max_attempts = _parse_int(
+        "MDP_RETRY_MAX_ATTEMPTS",
+        retry_max_attempts
+        if retry_max_attempts is not None
+        else _env("MDP_RETRY_MAX_ATTEMPTS") or "3",
+        minimum=1,
+    )
+    resolved_retry_initial_backoff = _parse_float(
+        "MDP_RETRY_INITIAL_BACKOFF",
+        retry_initial_backoff
+        if retry_initial_backoff is not None
+        else _env("MDP_RETRY_INITIAL_BACKOFF") or "1.0",
+    )
+    resolved_retry_max_backoff = _parse_float(
+        "MDP_RETRY_MAX_BACKOFF",
+        retry_max_backoff
+        if retry_max_backoff is not None
+        else _env("MDP_RETRY_MAX_BACKOFF") or "30.0",
+    )
+    if resolved_retry_max_backoff < resolved_retry_initial_backoff:
+        raise ConfigError("MDP_RETRY_MAX_BACKOFF must be >= MDP_RETRY_INITIAL_BACKOFF")
+    resolved_retry_multiplier = _parse_float(
+        "MDP_RETRY_MULTIPLIER",
+        retry_multiplier if retry_multiplier is not None else _env("MDP_RETRY_MULTIPLIER") or "2.0",
+        minimum=1.0,
+    )
+
     return Settings(
         repo_root=REPO_ROOT,
         dbt_dir=dbt_dir,
@@ -365,6 +459,23 @@ def load_settings(
         dq_min_fact_rows=resolved_dq_min_fact,
         dq_min_symbols=resolved_dq_min_symbols,
         dq_history_path=dq_history_path,
+        recovery_enabled=(
+            recovery_enabled
+            if recovery_enabled is not None
+            else _env_bool("MDP_RECOVERY_ENABLED", True)
+        ),
+        resume=(resume if resume is not None else _env_bool("MDP_RESUME", True)),
+        checkpoint_path=resolved_checkpoint_path,
+        dead_letter_path=resolved_dead_letter_path,
+        retry_max_attempts=resolved_retry_max_attempts,
+        retry_initial_backoff=resolved_retry_initial_backoff,
+        retry_max_backoff=resolved_retry_max_backoff,
+        retry_multiplier=resolved_retry_multiplier,
+        fail_on_quarantine=(
+            fail_on_quarantine
+            if fail_on_quarantine is not None
+            else _env_bool("MDP_FAIL_ON_QUARANTINE", True)
+        ),
         dbt_command=dbt_command,
         log_format=resolved_log_format,
     )

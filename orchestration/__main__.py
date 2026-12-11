@@ -106,6 +106,63 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="append-only data-quality history JSONL path",
     )
+    parser.add_argument(
+        "--recovery-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable checkpoint/resume, retries, and dead-letter quarantine (default: true)",
+    )
+    parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="resume from the run checkpoint instead of starting fresh (default: true)",
+    )
+    parser.add_argument(
+        "--checkpoint-path",
+        default=None,
+        help="task/partition checkpoint JSON path (default: <run_dir>/checkpoint.json)",
+    )
+    parser.add_argument(
+        "--dead-letter-path",
+        default=None,
+        help="dead-letter JSONL path (default: <run_dir>/dead_letter.jsonl)",
+    )
+    parser.add_argument(
+        "--retry-max-attempts",
+        type=int,
+        default=None,
+        help="max attempts per task/partition (default: 3)",
+    )
+    parser.add_argument(
+        "--retry-initial-backoff",
+        type=float,
+        default=None,
+        help="initial retry backoff in seconds (default: 1.0)",
+    )
+    parser.add_argument(
+        "--retry-max-backoff",
+        type=float,
+        default=None,
+        help="maximum retry backoff in seconds (default: 30.0)",
+    )
+    parser.add_argument(
+        "--retry-multiplier",
+        type=float,
+        default=None,
+        help="retry backoff multiplier (default: 2.0)",
+    )
+    parser.add_argument(
+        "--fail-on-quarantine",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="fail the run when poison records are quarantined (default: true)",
+    )
+    parser.add_argument(
+        "--recovery-status",
+        action="store_true",
+        help="print the resolved run checkpoint status and exit",
+    )
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--log-format", choices=("json", "text"), default=None)
     return parser.parse_args(argv)
@@ -139,12 +196,27 @@ def main(argv: list[str] | None = None) -> int:
             dq_min_fact_rows=args.dq_min_fact_rows,
             dq_min_symbols=args.dq_min_symbols,
             dq_history_path=args.dq_history_path,
+            recovery_enabled=args.recovery_enabled,
+            resume=args.resume,
+            checkpoint_path=args.checkpoint_path,
+            dead_letter_path=args.dead_letter_path,
+            retry_max_attempts=args.retry_max_attempts,
+            retry_initial_backoff=args.retry_initial_backoff,
+            retry_max_backoff=args.retry_max_backoff,
+            retry_multiplier=args.retry_multiplier,
+            fail_on_quarantine=args.fail_on_quarantine,
             run_id=args.run_id,
             log_format=args.log_format,
         )
     except ConfigError as exc:
         print(f"configuration error: {exc}", file=sys.stderr)
         return 2
+
+    if args.recovery_status:
+        from recovery import checkpoint_summary
+
+        print(json.dumps(checkpoint_summary(settings.checkpoint_path), indent=2))
+        return 0
 
     return run_pipeline(settings)
 

@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
     from orchestration.config import Settings
     from orchestration.logging_utils import EventLogger
+    from recovery.context import RecoveryContext
 
 
 class DAGError(ValueError):
@@ -59,6 +60,7 @@ class TaskContext:
     logger: EventLogger
     run_dir: Path
     upstream: dict[str, TaskResult] = field(default_factory=dict)
+    recovery: RecoveryContext | None = None
 
 
 def topological_order(tasks: Sequence[Task]) -> list[Task]:
