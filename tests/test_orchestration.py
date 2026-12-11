@@ -1,0 +1,150 @@
+import io
+import json
+
+import pytest
+
+from orchestration import runner
+from orchestration.config import ConfigError, load_settings
+from orchestration.dag import DAGError, Task, TaskResult, describe, topological_order
+from orchestration.logging_utils import EventLogger
+from orchestration.tasks import TASKS, TaskError
+
+ENV_KEYS = (
+    "MDP_RAW_SOURCE",
+    "MDP_SKIP_INGEST",
+    "MDP_INGEST_STRICT",
+    "MDP_SYMBOLS",
+    "MDP_TARGET_DATE",
+    "MDP_BRONZE_ROOT",
+    "MDP_UNIVERSE_PATH",
+    "MDP_DBT_DIR",
+    "MDP_DUCKDB_PATH",
+    "MDP_RUN_ROOT",
+    "MDP_RUN_ID",
+    "MDP_DBT_CMD",
+    "MDP_LOG_FORMAT",
+    "BRONZE_ROOT",
+    "UNIVERSE_PATH",
+)
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    for key in ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+
+def _ok(_ctx):
+    return TaskResult.succeeded("ok")
+
+
+def test_topological_order_respects_dependencies():
+    tasks = (
+        Task("c", _ok, depends_on=("a", "b")),
+        Task("a", _ok),
+        Task("b", _ok, depends_on=("a",)),
+    )
+    assert [task.name for task in topological_order(tasks)] == ["a", "b", "c"]
+
+
+def test_topological_order_rejects_unknown_dependency():
+    with pytest.raises(DAGError, match="unknown task"):
+        topological_order((Task("a", _ok, depends_on=("missing",)),))
+
+
+def test_topological_order_detects_cycle():
+    tasks = (
+        Task("a", _ok, depends_on=("b",)),
+        Task("b", _ok, depends_on=("a",)),
+    )
+    with pytest.raises(DAGError, match="cycle"):
+        topological_order(tasks)
+
+
+def test_declared_pipeline_dag_is_valid():
+    ordered = topological_order(TASKS)
+    names = [task.name for task in ordered]
+    assert names.index("validate") < names.index("ingest")
+    assert names.index("ingest") < names.index("dbt_run")
+    assert names.index("dbt_run") < names.index("dbt_test")
+    assert names[-1] == "summarize"
+    assert len(describe(TASKS)) == len(TASKS)
+
+
+def test_load_settings_defaults():
+    settings = load_settings()
+    assert settings.raw_source == "parquet"
+    assert settings.use_seed is False
+    assert settings.dbt_dir.name == "market_data_dbt"
+    assert settings.dbt_dir.is_absolute()
+    assert settings.bronze_root.is_absolute()
+    assert settings.run_dir.parent == settings.run_root
+    assert settings.dbt_vars()["raw_source"] == "parquet"
+
+
+def test_load_settings_env_overrides(monkeypatch):
+    monkeypatch.setenv("MDP_RAW_SOURCE", "seed")
+    monkeypatch.setenv("MDP_SYMBOLS", "aapl, msft")
+    monkeypatch.setenv("MDP_SKIP_INGEST", "1")
+    monkeypatch.setenv("MDP_RUN_ID", "unit-run")
+
+    settings = load_settings()
+    assert settings.raw_source == "seed"
+    assert settings.symbols == ("AAPL", "MSFT")
+    assert settings.skip_ingest is True
+    assert settings.run_id == "unit-run"
+    assert settings.ingest_enabled is False
+
+
+def test_load_settings_rejects_bad_source(monkeypatch):
+    monkeypatch.setenv("MDP_RAW_SOURCE", "bogus")
+    with pytest.raises(ConfigError):
+        load_settings()
+
+
+def test_event_logger_emits_structured_json():
+    stream = io.StringIO()
+    logger = EventLogger(stream=stream)
+    logger.emit("task_start", task="ingest")
+    payload = json.loads(stream.getvalue().strip())
+    assert payload["event"] == "task_start"
+    assert payload["task"] == "ingest"
+    assert payload["level"] == "INFO"
+    assert "ts" in payload
+
+
+def test_runner_aborts_with_nonzero_exit_on_failure(monkeypatch, tmp_path):
+    monkeypatch.setenv("MDP_RUN_ROOT", str(tmp_path))
+    monkeypatch.setenv("MDP_RUN_ID", "failure-run")
+    settings = load_settings(raw_source="seed")
+
+    def boom(_ctx):
+        raise TaskError("boom")
+
+    failing_tasks = (
+        Task("a", _ok),
+        Task("b", boom, depends_on=("a",)),
+        Task("c", _ok, depends_on=("b",)),
+    )
+    monkeypatch.setattr(runner, "TASKS", failing_tasks)
+
+    assert runner.run_pipeline(settings) == 1
+
+    summary = json.loads((settings.run_dir / "summary.json").read_text())
+    assert summary["status"] == "failed"
+    statuses = {task["task"]: task["status"] for task in summary["tasks"]}
+    assert statuses == {"a": "succeeded", "b": "failed"}
+    assert (settings.run_dir / "tasks" / "b.json").exists()
+
+
+def test_runner_returns_zero_when_all_tasks_succeed(monkeypatch, tmp_path):
+    monkeypatch.setenv("MDP_RUN_ROOT", str(tmp_path))
+    monkeypatch.setenv("MDP_RUN_ID", "success-run")
+    settings = load_settings(raw_source="seed")
+
+    happy_tasks = (Task("a", _ok), Task("b", _ok, depends_on=("a",)))
+    monkeypatch.setattr(runner, "TASKS", happy_tasks)
+
+    assert runner.run_pipeline(settings) == 0
+    summary = json.loads((settings.run_dir / "summary.json").read_text())
+    assert summary["status"] == "succeeded"

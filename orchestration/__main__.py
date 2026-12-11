@@ -1,0 +1,60 @@
+"""CLI entrypoint: ``python -m orchestration``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+from orchestration.config import ConfigError, load_settings
+from orchestration.dag import describe
+from orchestration.runner import run_pipeline
+from orchestration.tasks import TASKS
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="python -m orchestration",
+        description="Run the market-data pipeline end-to-end (ingest -> dbt -> tests).",
+    )
+    parser.add_argument("--list", action="store_true", help="print the task DAG and exit")
+    parser.add_argument("--raw-source", choices=("seed", "parquet"), default=None)
+    parser.add_argument("--symbols", default=None, help="comma-separated symbol override")
+    parser.add_argument("--date", dest="target_date", default=None, help="ingestion target date")
+    parser.add_argument(
+        "--skip-ingest",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="reuse existing bronze Parquet instead of fetching upstream",
+    )
+    parser.add_argument("--run-id", default=None)
+    parser.add_argument("--log-format", choices=("json", "text"), default=None)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+
+    if args.list:
+        for record in describe(TASKS):
+            print(json.dumps(record))
+        return 0
+
+    try:
+        settings = load_settings(
+            raw_source=args.raw_source,
+            symbols=args.symbols,
+            target_date=args.target_date,
+            skip_ingest=args.skip_ingest,
+            run_id=args.run_id,
+            log_format=args.log_format,
+        )
+    except ConfigError as exc:
+        print(f"configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    return run_pipeline(settings)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

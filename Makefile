@@ -3,7 +3,7 @@ SHELL := /bin/bash
 
 DBT_DIR := transforms/market_data_dbt
 
-.PHONY: check fmt fmt-check lint test dbt-build dbt-seed dbt-clean run run-offline plan
+.PHONY: check fmt fmt-check lint test test-integration dbt-build dbt-seed dbt-clean run run-offline plan
 
 check: fmt-check lint test dbt-build
 
@@ -17,7 +17,11 @@ lint:
 	uv run ruff check .
 
 test:
-	uv run pytest
+	uv run pytest -m "not integration"
+
+# End-to-end suite: real dbt + embedded DuckDB against seeded Parquet fixtures.
+test-integration:
+	uv run pytest -m integration tests/integration -v
 
 dbt-build:
 	cd $(DBT_DIR) && uv run dbt deps && uv run dbt build --profiles-dir .

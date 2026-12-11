@@ -51,10 +51,10 @@ orchestration/
   tasks.py                     validate / ingest / dbt seed·run·test / summarize tasks
   runner.py                    Sequential executor, structured logging, run ledger
   logging_utils.py             JSONL structured event logger
-tests/                         pytest suite
+tests/                         pytest suite (unit + tests/integration end-to-end)
 docs/                          Scaffolded documentation directory
 infra/                         Scaffolded infrastructure directory
-.github/workflows/ci.yml       CI workflow running make check
+.github/workflows/ci.yml       CI workflow: make check + integration job
 Makefile                       Unified fmt-check, lint, test, dbt build, and pipeline targets
 ```
 
@@ -91,7 +91,7 @@ validate ──┬──▶ dbt_deps ──┐
 | `validate` | — | Checks dbt project, universe CSV, and source mode | Read-only |
 | `dbt_deps` | `validate` | Installs dbt packages | Re-runnable |
 | `ingest` | `validate` | Fetches/upserts bronze Parquet; skipped when `raw_source=seed` | Upsert per `(symbol, date)`, latest `ingestion_ts` wins |
-| `dbt_seed` | `dbt_deps`, `ingest` | Loads the synthetic seed; skipped when `raw_source=parquet` | `dbt seed` truncates and reloads |
+| `dbt_seed` | `dbt_deps`, `ingest` | Loads all seeds, or only the `symbols` reference seed when `raw_source=parquet` | `dbt seed` truncates and reloads |
 | `dbt_run` | `dbt_seed` | Builds staging views + mart tables via `--vars` | dbt rebuilds relations deterministically |
 | `dbt_test` | `dbt_run` | Runs all dbt data tests | Pure assertions |
 | `summarize` | `dbt_test` | Reads DuckDB row counts, writes metrics | Read-only |
@@ -148,7 +148,7 @@ $ make run
 {"event":"task_start","task":"validate","depends_on":[]}
 {"event":"task_end","task":"validate","status":"succeeded","duration_ms":0.06,...}
 {"event":"task_end","task":"ingest","status":"succeeded","duration_ms":3077.02,"detail":"ingested 4/4 symbols ..."}
-{"event":"task_end","task":"dbt_seed","status":"skipped","detail":"raw_source=parquet uses bronze Parquet, no seed required"}
+{"event":"task_end","task":"dbt_seed","status":"succeeded","detail":"dbt seed complete (symbols reference only)"}
 {"event":"task_end","task":"dbt_run","status":"succeeded","duration_ms":8285.96,"detail":"dbt run complete"}
 {"event":"task_end","task":"dbt_test","status":"succeeded","duration_ms":6035.64,"detail":"dbt test complete"}
 {"event":"pipeline_metrics","row_counts":{"dim_date":4018,"dim_symbol":4,"fct_daily_ohlcv":20}}
@@ -225,6 +225,18 @@ make check
 3. `uv run pytest` (unit/smoke tests, including DAG ordering, config, and runner exit-code tests)
 4. `make dbt-build` (`dbt deps` + `dbt build --profiles-dir .`, running seeds, models, and data tests)
 
+### Integration tests
+
+`make test-integration` runs the end-to-end suite in `tests/integration/`. It
+exercises the real orchestrator, dbt CLI, embedded DuckDB, and seeded Parquet
+fixtures with no mocks or network access. Each test gets isolated bronze,
+warehouse, and run-ledger paths under pytest's `tmp_path`; the fixture reseeds
+committed CSVs, clears the dbt compile cache, and lets `tmp_path`/`monkeypatch`
+handle teardown. See [`tests/integration/README.md`](tests/integration/README.md)
+for the setup/teardown details and the scenario/coverage matrix (happy path,
+empty input, malformed input, and mid-pipeline failure). CI runs this in a
+separate `integration` job.
+
 Key dbt tests enforced on every build:
 - `unique` and `not_null` on dimension keys (`dim_date.date_key`, `dim_symbol.symbol_key`, `dim_symbol.symbol`) and required staging/fact columns
 - `relationships` from `fct_daily_ohlcv.symbol_key` -> `dim_symbol.symbol_key` and `fct_daily_ohlcv.date_key` -> `dim_date.date_key`
@@ -232,5 +244,5 @@ Key dbt tests enforced on every build:
 
 ## Status
 
-- **Implemented**: Bronze Parquet ingestion (`ingestion/`), DuckDB dbt star schema (`transforms/market_data_dbt/`), orchestrator with explicit DAG + structured logging (`orchestration/`), unit & dbt tests, and GitHub Actions CI (`.github/workflows/ci.yml`).
+- **Implemented**: Bronze Parquet ingestion (`ingestion/`), DuckDB dbt star schema (`transforms/market_data_dbt/`), orchestrator with explicit DAG + structured logging (`orchestration/`), unit, dbt, and end-to-end integration tests (`tests/integration/`), and GitHub Actions CI (`.github/workflows/ci.yml`).
 - **Scaffolded**: `infra/` and `docs/` (currently placeholder directories).

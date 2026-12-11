@@ -3,9 +3,9 @@ market_data_dbt:
   outputs:
     dev:
       type: duckdb
-      path: dev.duckdb
+      path: "{{ env_var('MDP_DUCKDB_PATH', 'dev.duckdb') }}"
       threads: 4
     ci:
       type: duckdb
-      path: ci.duckdb
+      path: "{{ env_var('MDP_DUCKDB_PATH', 'ci.duckdb') }}"
       threads: 4

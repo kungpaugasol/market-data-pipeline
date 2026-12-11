@@ -44,3 +44,6 @@ minversion = "8.0"
 addopts = "-q"
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "integration: end-to-end tests that run real dbt and DuckDB against seeded Parquet fixtures",
+]

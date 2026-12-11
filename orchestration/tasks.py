@@ -1,0 +1,198 @@
+"""Task implementations and the explicit pipeline DAG."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from orchestration.dag import Task, TaskContext, TaskResult
+
+if TYPE_CHECKING:
+    from orchestration.config import Settings
+
+METRIC_TABLES = ("dim_date", "dim_symbol", "fct_daily_ohlcv")
+
+
+class TaskError(RuntimeError):
+    """Task failure carrying captured subprocess output for structured logs."""
+
+    def __init__(self, message: str, *, stdout: str = "", stderr: str = "") -> None:
+        super().__init__(message)
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def _settings(ctx: TaskContext) -> Settings:
+    return ctx.settings
+
+
+def _exec(ctx: TaskContext, command: list[str], *, cwd: Path | None = None) -> str:
+    workdir = cwd or _settings(ctx).repo_root
+    ctx.logger.emit("task_command", command=command, cwd=str(workdir))
+    completed = subprocess.run(command, cwd=workdir, capture_output=True, text=True)
+    if completed.returncode != 0:
+        raise TaskError(
+            f"command failed with exit code {completed.returncode}: {' '.join(command)}",
+            stdout=completed.stdout[-4000:],
+            stderr=completed.stderr[-4000:],
+        )
+    return completed.stdout
+
+
+def _dbt_command(ctx: TaskContext, *args: str, with_vars: bool = True) -> list[str]:
+    settings = _settings(ctx)
+    command = [*settings.dbt_command, *args, "--profiles-dir", "."]
+    if with_vars:
+        command.extend(["--vars", json.dumps(settings.dbt_vars())])
+    return command
+
+
+def task_validate(ctx: TaskContext) -> TaskResult:
+    """Fail fast on missing project layout or unusable source configuration."""
+    settings = _settings(ctx)
+    project_file = settings.dbt_dir / "dbt_project.yml"
+    if not project_file.exists():
+        raise TaskError(f"dbt project not found: {project_file}")
+    if not settings.use_seed and not settings.symbols and not settings.universe_path.exists():
+        raise TaskError(
+            f"universe CSV not found and no MDP_SYMBOLS override: {settings.universe_path}"
+        )
+    if settings.use_seed and settings.ingest_enabled:
+        raise TaskError("raw_source=seed cannot run ingestion; use parquet or set skip_ingest")
+    return TaskResult.succeeded(
+        f"raw_source={settings.raw_source} ingest_enabled={settings.ingest_enabled} "
+        f"skip_ingest={settings.skip_ingest}"
+    )
+
+
+def task_dbt_deps(ctx: TaskContext) -> TaskResult:
+    """Install dbt package dependencies (no-op when none are declared)."""
+    _exec(ctx, _dbt_command(ctx, "deps", with_vars=False), cwd=_settings(ctx).dbt_dir)
+    return TaskResult.succeeded("dbt deps complete")
+
+
+def task_ingest(ctx: TaskContext) -> TaskResult:
+    """Fetch bronze OHLCV parquet; idempotent via per-(symbol, date) upsert."""
+    settings = _settings(ctx)
+    if not settings.ingest_enabled:
+        return TaskResult.skipped(
+            "ingestion disabled "
+            f"(raw_source={settings.raw_source}, skip_ingest={settings.skip_ingest})"
+        )
+
+    os.environ["BRONZE_ROOT"] = str(settings.bronze_root)
+    os.environ["UNIVERSE_PATH"] = str(settings.universe_path)
+
+    from ingestion.bronze.daily_ohlcv import run_daily_ingestion
+
+    result = run_daily_ingestion(
+        target_date=settings.target_date,
+        symbols=list(settings.symbols) if settings.symbols else None,
+        strict=settings.ingest_strict,
+    )
+    return TaskResult.succeeded(
+        f"ingested {result.succeeded}/{result.requested} symbols "
+        f"run_id={result.run_id} failed={result.failed}"
+    )
+
+
+def task_dbt_seed(ctx: TaskContext) -> TaskResult:
+    """Load seeds needed by the configured source mode.
+
+    Parquet mode still needs the ``symbols`` reference seed for ``dim_symbol``;
+    only the synthetic ``raw_daily_ohlcv`` seed is skipped.
+    """
+    settings = _settings(ctx)
+    if not settings.use_seed:
+        _exec(ctx, _dbt_command(ctx, "seed", "--select", "symbols"), cwd=settings.dbt_dir)
+        return TaskResult.succeeded("dbt seed complete (symbols reference only)")
+    _exec(ctx, _dbt_command(ctx, "seed"), cwd=settings.dbt_dir)
+    return TaskResult.succeeded("dbt seed complete")
+
+
+def task_dbt_run(ctx: TaskContext) -> TaskResult:
+    """(Re)build staging views and mart tables from the configured source."""
+    _exec(ctx, _dbt_command(ctx, "run"), cwd=_settings(ctx).dbt_dir)
+    return TaskResult.succeeded("dbt run complete")
+
+
+def task_dbt_test(ctx: TaskContext) -> TaskResult:
+    """Run all dbt data tests; any failed test makes the task exit non-zero."""
+    _exec(ctx, _dbt_command(ctx, "test"), cwd=_settings(ctx).dbt_dir)
+    return TaskResult.succeeded("dbt test complete")
+
+
+def task_summarize(ctx: TaskContext) -> TaskResult:
+    """Read warehouse row counts and emit pipeline metrics."""
+    settings = _settings(ctx)
+    if not settings.duckdb_path.exists():
+        raise TaskError(f"warehouse not found at {settings.duckdb_path}")
+
+    import duckdb
+
+    counts: dict[str, int] = {}
+    connection = duckdb.connect(str(settings.duckdb_path), read_only=True)
+    try:
+        for table in METRIC_TABLES:
+            try:
+                row = connection.execute(f"select count(*) from {table}").fetchone()
+                counts[table] = int(row[0]) if row else 0
+            except duckdb.Error:
+                counts[table] = -1
+    finally:
+        connection.close()
+
+    if counts.get("fct_daily_ohlcv", 0) <= 0:
+        raise TaskError(f"fact table is empty or missing: row_counts={counts}")
+
+    ctx.logger.emit("pipeline_metrics", row_counts=counts)
+    return TaskResult.succeeded(json.dumps(counts))
+
+
+TASKS: tuple[Task, ...] = (
+    Task(
+        "validate",
+        task_validate,
+        depends_on=(),
+        description="Validate project layout and source configuration",
+    ),
+    Task(
+        "dbt_deps",
+        task_dbt_deps,
+        depends_on=("validate",),
+        description="Install dbt package dependencies",
+    ),
+    Task(
+        "ingest",
+        task_ingest,
+        depends_on=("validate",),
+        description="Fetch and upsert bronze daily OHLCV Parquet",
+    ),
+    Task(
+        "dbt_seed",
+        task_dbt_seed,
+        depends_on=("dbt_deps", "ingest"),
+        description="Load deterministic seed (seed mode only)",
+    ),
+    Task(
+        "dbt_run",
+        task_dbt_run,
+        depends_on=("dbt_seed",),
+        description="Build staging views and star-schema mart tables",
+    ),
+    Task(
+        "dbt_test",
+        task_dbt_test,
+        depends_on=("dbt_run",),
+        description="Run dbt data tests",
+    ),
+    Task(
+        "summarize",
+        task_summarize,
+        depends_on=("dbt_test",),
+        description="Emit warehouse row-count metrics",
+    ),
+)

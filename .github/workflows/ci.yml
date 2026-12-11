@@ -27,3 +27,25 @@ jobs:
           name: orchestration-run
           path: run/
           if-no-files-found: ignore
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --all-extras
+      - name: Run integration tests (real dbt + DuckDB)
+        run: make test-integration
+      - name: Upload dbt integration artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-dbt-target
+          path: transforms/market_data_dbt/target/
+          if-no-files-found: ignore
