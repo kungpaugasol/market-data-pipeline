@@ -1,0 +1,26 @@
+version: 2
+
+models:
+  - name: fct_daily_ohlcv
+    description: "Daily OHLCV fact table at (symbol, trade_date) grain with dimension keys and derived measures."
+    columns:
+      - name: symbol_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_symbol')
+                field: symbol_key
+      - name: date_key
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: close
+        data_tests:
+          - not_null
+      - name: volume
+        data_tests:
+          - not_null
