@@ -1,10 +1,6 @@
 # Market Data Pipeline
 
-End-to-end batch pipeline: ingestion → dbt transforms → orchestration → CI. Built to demonstrate the full production DE stack.
-
-Ingest daily equity OHLCV from Yahoo Finance into partitioned Parquet, model it with dbt on Postgres, orchestrate the batch, and ship it with CI that lints, tests, and compiles the warehouse project.
-
-This is the batch counterpart to [apex-stream](https://github.com/kungpaugasol/apex-stream): same pipeline, batch vs. streaming — what changes and what doesn't.
+Batch market-data pipeline: Parquet ingestion -> dbt star schema on DuckDB -> CI.
 
 ## Architecture
 
@@ -12,164 +8,124 @@ This is the batch counterpart to [apex-stream](https://github.com/kungpaugasol/a
 yfinance
    │
    ▼
-ingestion/        Bronze: partition-aware Parquet landing zone
-   │              (dt=YYYY-MM-DD / symbol=TICKER, validated, retried)
-   ▼
-transforms/       dbt: staging → marts on Postgres
+bronze partitioned Parquet   (data/bronze/daily_ohlcv/dt=YYYY-MM-DD/symbol=TICKER/data.parquet)
    │
    ▼
-orchestration/    Batch scheduling and run wiring
+dbt staging                  (stg_daily_ohlcv: typed, normalized, deduped view)
+   │
+   ├──▶ dim_date             (calendar date spine, 2020-01-01 to 2030-12-31)
+   ├──▶ dim_symbol           (symbol reference metadata + surrogate symbol_key)
    │
    ▼
-.github/          CI: ruff · black · pytest · dbt compile
+fct_daily_ohlcv              (star-schema fact at symbol_key + date_key grain)
+   │
+   ▼
+CI                           (GitHub Actions: ruff format/lint, pytest, dbt build)
 ```
 
 ## Stack
 
-| Layer         | Tools                                                        |
-| ------------- | ------------------------------------------------------------ |
-| Ingestion     | Python 3.12, yfinance, pandas, pyarrow, pandera, tenacity    |
-| Storage       | Partitioned Parquet (bronze), Postgres (warehouse)           |
-| Transforms    | dbt-core, dbt-postgres                                       |
-| Orchestration | Batch scheduler over the ingestion and dbt DAG               |
-| CI            | GitHub Actions, ruff, black, pytest, Postgres 16 service     |
-| Packaging     | uv                                                           |
+| Layer | Tools |
+| --- | --- |
+| Language & Packaging | Python 3.12, uv |
+| Ingestion | yfinance, pandas, pyarrow, pandera, tenacity |
+| Warehouse | DuckDB |
+| Transforms | dbt-core, dbt-duckdb |
+| Quality & CI | GitHub Actions, ruff, pytest |
 
-## Repository layout
+## Repository Layout
 
 ```
 ingestion/
-  bronze/daily_ohlcv.py      Daily OHLCV fetch, validation, Parquet write
-  common/config.py           Env-driven paths and settings
-  universe/loader.py         Active symbol universe from CSV
+  bronze/daily_ohlcv.py        Daily OHLCV fetch, Pandera validation, partitioned Parquet write
+  bronze/schemas.py            Pandera schema for bronze daily OHLCV
+  common/                      Env config, logging, retry, notifications
+  universe/                    Active symbol universe CSV and loader
 transforms/
-  market_data_dbt/           dbt project (models, macros, tests, CI profile)
-orchestration/               Batch orchestration
-tests/                       Unit tests
-docs/                        Design notes
-infra/                       Infrastructure definitions
-.github/workflows/ci.yml     Lint, test, and dbt compile
+  market_data_dbt/             dbt project (models, seeds, macros, tests, DuckDB profiles)
+tests/                         pytest suite
+docs/                          Scaffolded documentation directory
+infra/                         Scaffolded infrastructure directory
+orchestration/                 Scaffolded orchestration directory
+.github/workflows/ci.yml       CI workflow running make check
+Makefile                       Unified fmt-check, lint, test, and dbt build targets
 ```
 
 ## Quickstart
 
-Requires [uv](https://docs.astral.sh/uv/) and Python 3.12.
+Requires Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 uv sync --all-extras
+make check
 ```
 
-### Run ingestion
+### Run Ingestion
 
 ```bash
 # Full active universe
 uv run python -m ingestion.bronze.daily_ohlcv
 
-# Target a historical day
+# Target a specific date or override symbols
 uv run python -m ingestion.bronze.daily_ohlcv --date 2026-08-15
-
-# Override the universe
 uv run python -m ingestion.bronze.daily_ohlcv --symbols AAPL,MSFT
 ```
 
-Rows land at `data/bronze/daily_ohlcv/dt=<date>/symbol=<ticker>/data.parquet`, deduplicated on `(symbol, Date)` with the latest ingestion winning.
+Bronze partitions are written to `data/bronze/daily_ohlcv/dt=<date>/symbol=<ticker>/data.parquet`.
 
-### Run transforms
+### Run dbt
+
+```bash
+# Default deterministic seed build from repo root
+make dbt-build
+
+# Or run directly inside transforms/market_data_dbt
+cd transforms/market_data_dbt
+uv run dbt deps
+uv run dbt build --profiles-dir .
+```
+
+## dbt Models
+
+The dbt project (`transforms/market_data_dbt`) builds a star schema on DuckDB (`staging` as views, `marts` as tables):
+
+| Model | Materialization | Grain | Description |
+| --- | --- | --- | --- |
+| `stg_daily_ohlcv` | view | `(symbol, trade_date)` | Typed, lowercased, and deduplicated raw OHLCV (latest `ingestion_ts` wins) |
+| `dim_date` | table | `date_key` | One row per calendar day (`2020-01-01` through `2030-12-31`) |
+| `dim_symbol` | table | `symbol_key` | One row per symbol with surrogate `symbol_key` and metadata from `symbols` seed |
+| `fct_daily_ohlcv` | table | `(symbol_key, date_key)` | Daily OHLCV fact joined to dims with derived `dollar_volume` and `daily_return` |
+
+### Data Source Modes
+
+- **`seed` (default)**: Reads from the offline synthetic seed `raw_daily_ohlcv` so `make check` and CI are deterministic without network access or local Parquet files.
+- **`parquet`**: Reads real ingested Parquet files from `data/bronze/daily_ohlcv/*/*/*.parquet` (overridable via `bronze_glob`):
 
 ```bash
 cd transforms/market_data_dbt
-uv run dbt deps
-uv run dbt run
-uv run dbt test
+uv run dbt build --profiles-dir . --vars '{raw_source: parquet}'
 ```
 
-The CI profile (`ci/profiles.yml`) points dbt at Postgres using `DBT_USER`, `DBT_PASSWORD`, and `DBT_PROFILES_DIR`.
+## Quality & Testing
 
-## dbt project
+Run the full check suite with:
 
-The dbt project lives in [`transforms/market_data_dbt`](transforms/market_data_dbt) and is configured by [`dbt_project.yml`](transforms/market_data_dbt/dbt_project.yml) (profile `market_data_dbt`, `model-paths: ["models"]`). The models below are the dbt **starter** models; the star schema in "Trade-offs & Failure Modes" is the target design, not yet built.
-
-### Models
-
-| Model | Materialization | Purpose |
-| --- | --- | --- |
-| `my_first_dbt_model` | table | Starter demo; selects an `id` column including a deliberate `null` |
-| `my_second_dbt_model` | view | Selects from the first via `ref()` where `id = 1` |
-
-`dbt_project.yml` defaults everything under `models/example/` to `view`; `my_first_dbt_model.sql` overrides itself to `table`.
-
-```sql
--- Use the `ref` function to select from other models
-
-select *
-from {{ ref('my_first_dbt_model') }}
-where id = 1
+```bash
+make check
 ```
 
-### Tests
+`make check` executes:
+1. `ruff format --check .` (formatting check)
+2. `ruff check .` (linting)
+3. `uv run pytest` (unit/smoke tests)
+4. `make dbt-build` (`dbt deps` + `dbt build --profiles-dir .`, running seeds, models, and data tests)
 
-| Test | Applied to | Failure mode it guards |
-| --- | --- | --- |
-| `unique` | `id` on both models | Duplicate keys → fact fan-out and double counting downstream |
-| `not_null` | `id` on both models | Missing key → silent row drops and broken joins |
-
-Caveat: `my_first_dbt_model` emits a `null` id without filtering it, so its `not_null` test is expected to fail until the starter is replaced.
-
-`macros/`, `tests/`, `seeds/`, `snapshots/`, and `analyses/` are empty placeholders for now.
-
-## Configuration
-
-Configuration is read from the environment (optionally via `.env`):
-
-| Variable            | Default                                   | Purpose                       |
-| ------------------- | ----------------------------------------- | ----------------------------- |
-| `BRONZE_ROOT`       | `data/bronze`                             | Bronze Parquet root           |
-| `UNIVERSE_PATH`     | `ingestion/universe/equities_universe.csv`| Active symbol universe        |
-| `SLACK_WEBHOOK_URL` | _(unset)_                                 | Optional run-summary webhook  |
-
-## CI
-
-On every push and pull request to `main`, GitHub Actions:
-
-1. Spins up a Postgres 16 service.
-2. Installs dependencies with `uv sync --all-extras`.
-3. Lints with `ruff` and checks formatting with `black`.
-4. Runs `pytest`.
-5. Runs `dbt deps`, `dbt debug`, and `dbt compile` against the CI profile.
-
-## Trade-offs & Failure Modes
-
-### Star schema vs. wide table
-
-The dbt layer targets a **star schema**: a narrow `fct_daily_ohlcv` fact keyed on `(symbol, date)` surrounded by dimensions (`dim_symbol`, `dim_date`). The alternative is a single wide, denormalized OHLCV table.
-
-| | Star schema | Wide table |
-| --- | --- | --- |
-| Dimension changes | Update one dim row; facts untouched | Rewrite every historical row |
-| Query surface | Flexible joins for BI, consistent grain | Simple, fast reads for one shape |
-| Cost | More joins, more models to maintain | Denormalization drift, storage bloat |
-
-Trade-off: we pay join and modeling complexity to keep a stable grain and make additions like sector or exchange metadata a dimension update rather than a full backfill. A wide table wins when there is exactly one consumer and one query shape.
-
-**Failure modes:** many-to-many joins fan out the fact and inflate volume; a fact arriving before its dimension row yields a missing surrogate key (see late-arriving data); and silently duplicated dimension rows break `unique`/`not_null` tests on every fact join.
-
-### Incremental models and late-arriving data
-
-Fact builds are **incremental**, keyed on `(symbol, date)`. Because upstream data is not append-only — yfinance restates a day after a split, backfills gaps, or corrects an earlier close — a naive `where date > max(date)` filter silently drops corrections.
-
-The write path handles this two ways:
-
-- Bronze ingestion deduplicates on `(symbol, Date)`, keeping the **latest** `ingestion_ts` per key.
-- The incremental model reprocesses a **lookback window** (recent days, not just the newest) and merges on the unique key — delete+insert or merge — so late rows overwrite stale ones.
-
-**Failure modes:** a filter keyed only on `max(ingestion_ts)` loses rows that arrive out of order; too small a lookback misses restatements older than the window; a non-idempotent merge double-counts on re-run; and comparing on timestamp instead of the business key produces phantom rows. Any logic change to the incremental predicate requires a deliberate `--full-refresh`.
-
-### Schema evolution
-
-Upstream fields drift: new price columns appear, names change, types shift (e.g. a float close arriving as a string). Ingestion validates against a pandera schema before writing; dbt handles column additions on rebuild.
-
-**Failure modes:** a strict schema that rejects *any* new column halts ingestion on harmless upstream drift — validation should allow additive columns and only guard required ones; `on_schema_change` left at `ignore` quietly nulls new columns; a type change that passes coercion can corrupt aggregates; and Parquet partitions written under different schemas fail to read back uniformly, forcing a partition rewrite.
+Key dbt tests enforced on every build:
+- `unique` and `not_null` on dimension keys (`dim_date.date_key`, `dim_symbol.symbol_key`, `dim_symbol.symbol`) and required staging/fact columns
+- `relationships` from `fct_daily_ohlcv.symbol_key` -> `dim_symbol.symbol_key` and `fct_daily_ohlcv.date_key` -> `dim_date.date_key`
+- Singular grain test `assert_fct_daily_ohlcv_grain_unique` verifying `(symbol_key, date_key)` uniqueness in `fct_daily_ohlcv`
 
 ## Status
 
-Ingestion and the dbt project are the working core. `orchestration/`, `tests/`, `docs/`, and `infra/` are scaffolded placeholders that will grow into the full run wiring, test suite, and deployment layer.
+- **Implemented**: Bronze Parquet ingestion (`ingestion/`), DuckDB dbt star schema (`transforms/market_data_dbt/`), unit & dbt tests, and GitHub Actions CI (`.github/workflows/ci.yml`).
+- **Scaffolded**: `orchestration/`, `infra/`, and `docs/` (currently placeholder directories).
