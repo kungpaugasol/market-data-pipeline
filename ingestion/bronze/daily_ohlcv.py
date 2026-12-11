@@ -1,16 +1,16 @@
 import argparse
-import uuid
 import logging
+import uuid
 
 import pandas as pd
 import yfinance as yf
-
-from ingestion.universe.loader import get_active_universe
 from ingestion.bronze.schemas import daily_ohlcv_schema
-from ingestion.common.retry import fetch_with_backoff
 from ingestion.common.logging_config import configure_logging
 from ingestion.common.notifications import notify_slack
+from ingestion.common.retry import fetch_with_backoff
+
 from ingestion.common.config import BRONZE_ROOT, SLACK_WEBHOOK_URL
+from ingestion.universe.loader import get_active_universe
 
 logger = logging.getLogger(__name__)
 
@@ -72,8 +72,18 @@ def run_daily_ingestion(target_date: str | None = None, symbols: list[str] | Non
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Bronze daily OHLCV ingestion")
-    parser.add_argument("--date", type=str, default=None, help="Target date, e.g. 2026-08-15 (re-run a historical day)")
-    parser.add_argument("--symbols", type=str, default=None, help="Comma-separated symbols to override the universe, e.g. AAPL,MSFT")
+    parser.add_argument(
+        "--date",
+        type=str,
+        default=None,
+        help="Target date, e.g. 2026-08-15 (re-run a historical day)",
+    )
+    parser.add_argument(
+        "--symbols",
+        type=str,
+        default=None,
+        help="Comma-separated symbols to override the universe, e.g. AAPL,MSFT",
+    )
     return parser.parse_args()
 
 
