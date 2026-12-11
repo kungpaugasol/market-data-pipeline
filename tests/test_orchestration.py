@@ -15,6 +15,11 @@ ENV_KEYS = (
     "MDP_INGEST_STRICT",
     "MDP_FULL_REFRESH",
     "MDP_INCREMENTAL_LOOKBACK_DAYS",
+    "MDP_BACKFILL_START",
+    "MDP_BACKFILL_END",
+    "MDP_BACKFILL_CHUNK_DAYS",
+    "MDP_BACKFILL_STATE_DIR",
+    "MDP_BACKFILL_RESUME",
     "MDP_SYMBOLS",
     "MDP_TARGET_DATE",
     "MDP_BRONZE_ROOT",
@@ -116,6 +121,40 @@ def test_load_settings_rejects_bad_lookback(monkeypatch):
     with pytest.raises(ConfigError):
         load_settings()
     monkeypatch.setenv("MDP_INCREMENTAL_LOOKBACK_DAYS", "not-a-number")
+    with pytest.raises(ConfigError):
+        load_settings()
+
+
+def test_load_settings_backfill_range(monkeypatch):
+    monkeypatch.setenv("MDP_BACKFILL_START", "2024-01-01")
+    monkeypatch.setenv("MDP_BACKFILL_END", "2024-01-31")
+    monkeypatch.setenv("MDP_BACKFILL_CHUNK_DAYS", "7")
+
+    settings = load_settings()
+
+    assert settings.backfill_enabled is True
+    assert settings.backfill_start == "2024-01-01"
+    assert settings.backfill_end == "2024-01-31"
+    assert settings.backfill_chunk_days == 7
+    assert settings.backfill_resume is True
+    assert settings.backfill_state_dir.name == "backfill"
+
+
+def test_load_settings_rejects_invalid_backfill(monkeypatch):
+    monkeypatch.setenv("MDP_BACKFILL_START", "2024-01-01")
+    with pytest.raises(ConfigError):
+        load_settings()
+
+    monkeypatch.setenv("MDP_BACKFILL_END", "2023-12-31")
+    with pytest.raises(ConfigError, match="on or before"):
+        load_settings()
+
+    monkeypatch.setenv("MDP_BACKFILL_END", "not-a-date")
+    with pytest.raises(ConfigError):
+        load_settings()
+
+    monkeypatch.delenv("MDP_BACKFILL_START")
+    monkeypatch.setenv("MDP_BACKFILL_END", "2024-01-01")
     with pytest.raises(ConfigError):
         load_settings()
 

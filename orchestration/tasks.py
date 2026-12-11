@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -70,6 +71,17 @@ def task_validate(ctx: TaskContext) -> TaskResult:
         )
     if settings.use_seed and settings.ingest_enabled:
         raise TaskError("raw_source=seed cannot run ingestion; use parquet or set skip_ingest")
+    if settings.backfill_enabled and not settings.ingest_enabled:
+        raise TaskError(
+            "backfill requires live ingestion "
+            f"(raw_source={settings.raw_source}, skip_ingest={settings.skip_ingest})"
+        )
+    if settings.backfill_enabled:
+        return TaskResult.succeeded(
+            f"raw_source={settings.raw_source} backfill={settings.backfill_start}"
+            f"..{settings.backfill_end} chunk_days={settings.backfill_chunk_days} "
+            f"resume={settings.backfill_resume}"
+        )
     return TaskResult.succeeded(
         f"raw_source={settings.raw_source} ingest_enabled={settings.ingest_enabled} "
         f"skip_ingest={settings.skip_ingest}"
@@ -93,6 +105,35 @@ def task_ingest(ctx: TaskContext) -> TaskResult:
 
     os.environ["BRONZE_ROOT"] = str(settings.bronze_root)
     os.environ["UNIVERSE_PATH"] = str(settings.universe_path)
+
+    if settings.backfill_enabled:
+        from ingestion.backfill import BackfillRequest, BackfillRunner, resolve_symbols
+
+        request = BackfillRequest(
+            start=date.fromisoformat(str(settings.backfill_start)),
+            end=date.fromisoformat(str(settings.backfill_end)),
+            symbols=tuple(settings.symbols) if settings.symbols else resolve_symbols(None),
+            chunk_days=settings.backfill_chunk_days,
+        )
+        state_path = settings.backfill_state_dir / f"{request.fingerprint()}.json"
+        runner = BackfillRunner(
+            request,
+            bronze_root=settings.bronze_root,
+            state_path=state_path,
+            resume=settings.backfill_resume,
+            strict=settings.ingest_strict,
+        )
+        summary = runner.run()
+        report_path = summary.write_json(ctx.run_dir / "backfill_summary.json")
+        if summary.status != "succeeded":
+            raise TaskError(
+                f"backfill failed for {summary.failed_chunks} chunk(s); report={report_path}"
+            )
+        return TaskResult.succeeded(
+            f"backfill {request.start}..{request.end}: "
+            f"{summary.completed_chunks} completed, {summary.skipped_chunks} skipped, "
+            f"{summary.rows_written} rows; report={report_path}"
+        )
 
     from ingestion.bronze.daily_ohlcv import run_daily_ingestion
 
@@ -122,14 +163,22 @@ def task_dbt_seed(ctx: TaskContext) -> TaskResult:
 
 
 def task_dbt_run(ctx: TaskContext) -> TaskResult:
-    """Build staging views and apply the incremental / full-refresh mart path."""
+    """Build staging views and apply the incremental / full-refresh mart path.
+
+    A historical backfill can add dates older than the incremental watermark, so
+    it deliberately reuses the same models through dbt's full-refresh branch.
+    """
     settings = _settings(ctx)
+    full_refresh = settings.full_refresh or settings.backfill_enabled
     _exec(
         ctx,
-        _dbt_command(ctx, "run", full_refresh=settings.full_refresh),
+        _dbt_command(ctx, "run", full_refresh=full_refresh),
         cwd=settings.dbt_dir,
     )
-    mode = "full-refresh" if settings.full_refresh else "incremental"
+    if settings.backfill_enabled:
+        mode = "full-refresh (backfill)"
+    else:
+        mode = "full-refresh" if settings.full_refresh else "incremental"
     return TaskResult.succeeded(
         f"dbt run complete ({mode}, lookback_days={settings.incremental_lookback_days})"
     )

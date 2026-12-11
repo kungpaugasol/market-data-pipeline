@@ -1,7 +1,10 @@
 import argparse
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import date, timedelta
+from pathlib import Path
 
 import pandas as pd
 import yfinance as yf
@@ -14,6 +17,8 @@ from ingestion.common.retry import fetch_with_backoff
 from ingestion.universe.loader import get_active_universe
 
 logger = logging.getLogger(__name__)
+
+FetchFn = Callable[..., pd.DataFrame]
 
 
 class IngestionError(RuntimeError):
@@ -40,9 +45,31 @@ class IngestionResult:
         }
 
 
-def fetch_daily_ohlcv(symbol: str, run_id: str, ingestion_ts: pd.Timestamp) -> pd.DataFrame:
+def fetch_daily_ohlcv(
+    symbol: str,
+    run_id: str,
+    ingestion_ts: pd.Timestamp,
+    *,
+    start: date | str | None = None,
+    end: date | str | None = None,
+) -> pd.DataFrame:
+    """Fetch OHLCV history for one symbol.
+
+    ``start``/``end`` are inclusive dates used by the historical backfill. When
+    omitted, the live incremental path keeps its original trailing 5-day window.
+    """
     ticker = yf.Ticker(symbol)
-    df = ticker.history(period="5d", auto_adjust=False)
+    if start is not None and end is not None:
+        start_date = date.fromisoformat(start) if isinstance(start, str) else start
+        end_date = date.fromisoformat(end) if isinstance(end, str) else end
+        # yfinance's ``end`` is exclusive, so request one day past the range.
+        df = ticker.history(
+            start=start_date.isoformat(),
+            end=(end_date + timedelta(days=1)).isoformat(),
+            auto_adjust=False,
+        )
+    else:
+        df = ticker.history(period="5d", auto_adjust=False)
     df = df.reset_index()
     df["symbol"] = symbol
     df["source"] = "yfinance"
@@ -51,12 +78,29 @@ def fetch_daily_ohlcv(symbol: str, run_id: str, ingestion_ts: pd.Timestamp) -> p
     return df
 
 
-def write_partitioned(df: pd.DataFrame, symbol: str, target_date: str | None = None):
+def write_partitioned(
+    df: pd.DataFrame,
+    symbol: str,
+    target_date: str | None = None,
+    *,
+    bronze_root: Path | None = None,
+) -> int:
+    """Upsert rows into per-day bronze partitions.
+
+    Existing partitions are merged with the new batch by ``(symbol, Date)``,
+    keeping the row with the latest ``ingestion_ts``. Returns the number of
+    incoming rows that were written.
+    """
+    if df.empty:
+        return 0
+
+    root = Path(bronze_root) if bronze_root is not None else BRONZE_ROOT
+    written = 0
     for run_date, group in df.groupby(df["Date"].dt.date):
         if target_date and str(run_date) != target_date:
             continue  # skip rows outside the requested date when --date is given
 
-        partition_path = BRONZE_ROOT / "daily_ohlcv" / f"dt={run_date}" / f"symbol={symbol}"
+        partition_path = root / "daily_ohlcv" / f"dt={run_date}" / f"symbol={symbol}"
         partition_path.mkdir(parents=True, exist_ok=True)
         file_path = partition_path / "data.parquet"
 
@@ -70,15 +114,47 @@ def write_partitioned(df: pd.DataFrame, symbol: str, target_date: str | None = N
             combined = group
 
         combined.to_parquet(file_path, index=False)
+        written += len(group)
+
+    return written
+
+
+def ingest_symbol(
+    symbol: str,
+    *,
+    run_id: str,
+    ingestion_ts: pd.Timestamp,
+    target_date: str | None = None,
+    start: date | str | None = None,
+    end: date | str | None = None,
+    bronze_root: Path | None = None,
+    fetch_fn: FetchFn = fetch_daily_ohlcv,
+) -> int:
+    """Fetch, validate, and upsert one symbol; return rows written.
+
+    Shared by the live/incremental path (``run_daily_ingestion``) and the
+    historical backfill runner so both use identical fetch, validation, and
+    partition-upsert logic.
+    """
+    df = fetch_with_backoff(fetch_fn, symbol, run_id, ingestion_ts, start=start, end=end)
+    if df is None or df.empty:
+        return 0
+    df = daily_ohlcv_schema.validate(df, lazy=True)
+    return write_partitioned(df, symbol, target_date=target_date, bronze_root=bronze_root)
 
 
 def run_daily_ingestion(
     target_date: str | None = None,
     symbols: list[str] | None = None,
     strict: bool = False,
+    *,
+    fetch_fn: FetchFn = fetch_daily_ohlcv,
+    bronze_root: Path | None = None,
+    run_id: str | None = None,
+    ingestion_ts: pd.Timestamp | None = None,
 ) -> IngestionResult:
-    run_id = str(uuid.uuid4())
-    ingestion_ts = pd.Timestamp.now("UTC")
+    run_id = run_id or str(uuid.uuid4())
+    ingestion_ts = ingestion_ts if ingestion_ts is not None else pd.Timestamp.now("UTC")
     universe = symbols if symbols else get_active_universe()
 
     success_count = 0
@@ -86,10 +162,15 @@ def run_daily_ingestion(
 
     for symbol in universe:
         try:
-            df = fetch_with_backoff(fetch_daily_ohlcv, symbol, run_id, ingestion_ts)
-            df = daily_ohlcv_schema.validate(df, lazy=True)
-            write_partitioned(df, symbol, target_date=target_date)
-            logger.info(f"Ingested {symbol}: {len(df)} rows [run_id={run_id}]")
+            rows = ingest_symbol(
+                symbol,
+                run_id=run_id,
+                ingestion_ts=ingestion_ts,
+                target_date=target_date,
+                bronze_root=bronze_root,
+                fetch_fn=fetch_fn,
+            )
+            logger.info(f"Ingested {symbol}: {rows} rows [run_id={run_id}]")
             success_count += 1
         except Exception as e:
             logger.error(f"Failed to ingest {symbol}: {e} [run_id={run_id}]")

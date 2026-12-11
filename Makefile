@@ -3,7 +3,7 @@ SHELL := /bin/bash
 
 DBT_DIR := transforms/market_data_dbt
 
-.PHONY: check fmt fmt-check lint test test-integration dbt-build dbt-build-full dbt-seed dbt-clean run run-offline run-full plan
+.PHONY: check fmt fmt-check lint test test-integration dbt-build dbt-build-full dbt-seed dbt-clean run run-offline run-full backfill plan
 
 check: fmt-check lint test dbt-build
 
@@ -47,6 +47,18 @@ run-offline:
 # Rebuild incremental models from scratch instead of applying the watermark.
 run-full:
 	MDP_FULL_REFRESH=1 uv run python -m orchestration
+
+# Historical backfill through the same dbt models (auto full-refresh).
+# Usage: make backfill START=2024-01-01 END=2024-03-31 [SYMBOLS=AAPL,MSFT] [CHUNK_DAYS=7]
+START ?=
+END ?=
+SYMBOLS ?=
+CHUNK_DAYS ?= 1
+backfill:
+	@test -n "$(START)" || { echo "START=YYYY-MM-DD is required" >&2; exit 2; }
+	@test -n "$(END)" || { echo "END=YYYY-MM-DD is required" >&2; exit 2; }
+	uv run python -m orchestration --backfill-start $(START) --backfill-end $(END) \
+		--backfill-chunk-days $(CHUNK_DAYS) $(if $(SYMBOLS),--symbols $(SYMBOLS),)
 
 # Print the orchestration DAG without executing.
 plan:

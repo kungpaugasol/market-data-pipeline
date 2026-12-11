@@ -10,6 +10,11 @@ launched from any working directory. No paths or credentials are hardcoded:
 ``MDP_INCREMENTAL_LOOKBACK_DAYS`` int (default: 7; late-arrival re-read window)
 ``MDP_SYMBOLS``      comma-separated symbol override
 ``MDP_TARGET_DATE``  yyyy-mm-dd ingestion target (default: all days returned)
+``MDP_BACKFILL_START`` yyyy-mm-dd backfill range start (inclusive)
+``MDP_BACKFILL_END``   yyyy-mm-dd backfill range end (inclusive)
+``MDP_BACKFILL_CHUNK_DAYS`` int      (default: 1; calendar days per backfill chunk)
+``MDP_BACKFILL_STATE_DIR`` path      (default: repo ``run/backfill``)
+``MDP_BACKFILL_RESUME`` 1 | 0        (default: 1; skip completed backfill chunks)
 ``MDP_BRONZE_ROOT``  bronze parquet root (default: repo ``data/bronze``)
 ``MDP_UNIVERSE_PATH`` universe CSV (default: repo ``ingestion/universe/...``)
 ``MDP_DBT_DIR``      dbt project dir (default: repo ``transforms/market_data_dbt``)
@@ -25,7 +30,7 @@ from __future__ import annotations
 import os
 import shlex
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -67,6 +72,15 @@ def _parse_symbols(raw: str | None) -> tuple[str, ...] | None:
     return symbols or None
 
 
+def _parse_iso_date(name: str, raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    try:
+        return date.fromisoformat(raw.strip()).isoformat()
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a YYYY-MM-DD date, got {raw!r}") from exc
+
+
 @dataclass(frozen=True)
 class Settings:
     """Resolved, immutable pipeline configuration."""
@@ -85,6 +99,11 @@ class Settings:
     ingest_strict: bool
     full_refresh: bool
     incremental_lookback_days: int
+    backfill_start: str | None
+    backfill_end: str | None
+    backfill_chunk_days: int
+    backfill_state_dir: Path
+    backfill_resume: bool
     dbt_command: tuple[str, ...]
     log_format: str
 
@@ -97,6 +116,11 @@ class Settings:
     def ingest_enabled(self) -> bool:
         """True when the ingest task should hit the upstream data source."""
         return self.raw_source == "parquet" and not self.skip_ingest
+
+    @property
+    def backfill_enabled(self) -> bool:
+        """True when ingestion should run a historical backfill instead of live."""
+        return self.backfill_start is not None and self.backfill_end is not None
 
     @property
     def run_dir(self) -> Path:
@@ -128,6 +152,10 @@ class Settings:
             "ingest_strict": self.ingest_strict,
             "full_refresh": self.full_refresh,
             "incremental_lookback_days": self.incremental_lookback_days,
+            "backfill_start": self.backfill_start,
+            "backfill_end": self.backfill_end,
+            "backfill_chunk_days": self.backfill_chunk_days,
+            "backfill_resume": self.backfill_resume,
             "run_id": self.run_id,
             "log_format": self.log_format,
         }
@@ -145,6 +173,11 @@ def load_settings(
     skip_ingest: bool | None = None,
     full_refresh: bool | None = None,
     incremental_lookback_days: int | None = None,
+    backfill_start: str | None = None,
+    backfill_end: str | None = None,
+    backfill_chunk_days: int | None = None,
+    backfill_state_dir: str | None = None,
+    backfill_resume: bool | None = None,
     run_id: str | None = None,
     log_format: str | None = None,
 ) -> Settings:
@@ -189,6 +222,39 @@ def load_settings(
     if resolved_lookback < 0:
         raise ConfigError("MDP_INCREMENTAL_LOOKBACK_DAYS must be >= 0")
 
+    resolved_backfill_start = _parse_iso_date(
+        "MDP_BACKFILL_START", backfill_start or _env("MDP_BACKFILL_START")
+    )
+    resolved_backfill_end = _parse_iso_date(
+        "MDP_BACKFILL_END", backfill_end or _env("MDP_BACKFILL_END")
+    )
+    if (resolved_backfill_start is None) != (resolved_backfill_end is None):
+        raise ConfigError("MDP_BACKFILL_START and MDP_BACKFILL_END must be set together")
+    if (
+        resolved_backfill_start
+        and resolved_backfill_end
+        and resolved_backfill_start > resolved_backfill_end
+    ):
+        raise ConfigError("MDP_BACKFILL_START must be on or before MDP_BACKFILL_END")
+
+    raw_chunk_days = (
+        backfill_chunk_days
+        if backfill_chunk_days is not None
+        else _env("MDP_BACKFILL_CHUNK_DAYS") or "1"
+    )
+    try:
+        resolved_chunk_days = int(raw_chunk_days)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"MDP_BACKFILL_CHUNK_DAYS must be an integer, got {raw_chunk_days!r}"
+        ) from exc
+    if resolved_chunk_days < 1:
+        raise ConfigError("MDP_BACKFILL_CHUNK_DAYS must be >= 1")
+
+    backfill_state_dir = _resolve_path(
+        backfill_state_dir or _env("MDP_BACKFILL_STATE_DIR"), run_root / "backfill"
+    )
+
     return Settings(
         repo_root=REPO_ROOT,
         dbt_dir=dbt_dir,
@@ -206,6 +272,15 @@ def load_settings(
             full_refresh if full_refresh is not None else _env_bool("MDP_FULL_REFRESH", False)
         ),
         incremental_lookback_days=resolved_lookback,
+        backfill_start=resolved_backfill_start,
+        backfill_end=resolved_backfill_end,
+        backfill_chunk_days=resolved_chunk_days,
+        backfill_state_dir=backfill_state_dir,
+        backfill_resume=(
+            backfill_resume
+            if backfill_resume is not None
+            else _env_bool("MDP_BACKFILL_RESUME", True)
+        ),
         dbt_command=dbt_command,
         log_format=resolved_log_format,
     )

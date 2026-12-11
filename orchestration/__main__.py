@@ -39,6 +39,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="days of history to re-read for late-arriving records (default: 7)",
     )
+    parser.add_argument(
+        "--backfill-start",
+        default=None,
+        help="inclusive YYYY-MM-DD start date for a historical backfill",
+    )
+    parser.add_argument(
+        "--backfill-end",
+        default=None,
+        help="inclusive YYYY-MM-DD end date for a historical backfill",
+    )
+    parser.add_argument(
+        "--backfill-chunk-days",
+        type=int,
+        default=None,
+        help="calendar days per backfill chunk (default: 1)",
+    )
+    parser.add_argument(
+        "--backfill-state-dir",
+        default=None,
+        help="directory for resumable backfill ledgers (default: run/backfill)",
+    )
+    parser.add_argument(
+        "--backfill-resume",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="skip already-completed backfill chunks (default: true)",
+    )
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--log-format", choices=("json", "text"), default=None)
     return parser.parse_args(argv)
@@ -60,6 +87,11 @@ def main(argv: list[str] | None = None) -> int:
             skip_ingest=args.skip_ingest,
             full_refresh=args.full_refresh,
             incremental_lookback_days=args.incremental_lookback_days,
+            backfill_start=args.backfill_start,
+            backfill_end=args.backfill_end,
+            backfill_chunk_days=args.backfill_chunk_days,
+            backfill_state_dir=args.backfill_state_dir,
+            backfill_resume=args.backfill_resume,
             run_id=args.run_id,
             log_format=args.log_format,
         )

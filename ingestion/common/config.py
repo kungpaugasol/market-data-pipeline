@@ -19,3 +19,4 @@ def _resolve(raw: str | None, default: str) -> Path:
 BRONZE_ROOT = _resolve(os.getenv("BRONZE_ROOT"), "data/bronze")
 SLACK_WEBHOOK_URL = os.getenv("SLACK_WEBHOOK_URL") or None
 UNIVERSE_PATH = _resolve(os.getenv("UNIVERSE_PATH"), "ingestion/universe/equities_universe.csv")
+BACKFILL_STATE_ROOT = _resolve(os.getenv("BACKFILL_STATE_ROOT"), "run/backfill")

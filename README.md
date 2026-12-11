@@ -40,6 +40,7 @@ orchestration summarize      (DuckDB row-count metrics + run ledger)
 ingestion/
   bronze/daily_ohlcv.py        Daily OHLCV fetch, Pandera validation, partitioned Parquet write
   bronze/schemas.py            Pandera schema for bronze daily OHLCV
+  backfill.py                  Chunked, resumable historical backfill runner + CLI
   incremental.py               Watermark-driven DuckDB merge/append loader + state store
   common/                      Env config, logging, retry, notifications
   universe/                    Active symbol universe CSV and loader
@@ -77,6 +78,7 @@ and exits non-zero if any task fails.
 ```bash
 make run          # live: yfinance -> bronze Parquet -> dbt -> tests -> metrics
 make run-offline  # deterministic: committed seed -> dbt -> tests -> metrics
+make backfill START=2024-01-01 END=2024-03-31   # historical range, resumable
 make plan         # print the DAG without executing anything
 ```
 
@@ -103,8 +105,11 @@ declared DAG serves both source modes.
 ### Configuration
 
 All settings come from environment variables (no hardcoded paths or credentials).
-CLI flags (`--raw-source`, `--symbols`, `--date`, `--skip-ingest`, `--run-id`,
-`--log-format`) override the environment.
+CLI flags (`--raw-source`, `--symbols`, `--date`, `--skip-ingest`,
+`--backfill-start`, `--backfill-end`, `--backfill-chunk-days`,
+`--backfill-state-dir`, `--backfill-resume`, `--full-refresh`,
+`--incremental-lookback-days`, `--run-id`, `--log-format`) override the
+environment.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -115,6 +120,11 @@ CLI flags (`--raw-source`, `--symbols`, `--date`, `--skip-ingest`, `--run-id`,
 | `MDP_INCREMENTAL_LOOKBACK_DAYS` | `7` | Days of history re-read on incremental runs for late-arriving records |
 | `MDP_SYMBOLS` | universe CSV | Comma-separated symbol override, e.g. `AAPL,MSFT` |
 | `MDP_TARGET_DATE` | all returned | Keep only rows for a specific `YYYY-MM-DD` |
+| `MDP_BACKFILL_START` | unset | Inclusive `YYYY-MM-DD` start of a historical backfill (set with `MDP_BACKFILL_END`) |
+| `MDP_BACKFILL_END` | unset | Inclusive `YYYY-MM-DD` end of a historical backfill |
+| `MDP_BACKFILL_CHUNK_DAYS` | `1` | Calendar days per backfill chunk |
+| `MDP_BACKFILL_STATE_DIR` | `run/backfill` | Directory for resumable backfill ledgers keyed by request fingerprint |
+| `MDP_BACKFILL_RESUME` | `1` | Skip chunks already marked complete in the ledger |
 | `MDP_BRONZE_ROOT` | `data/bronze` | Bronze Parquet root (also honors `BRONZE_ROOT`) |
 | `MDP_UNIVERSE_PATH` | `ingestion/universe/equities_universe.csv` | Universe CSV (also honors `UNIVERSE_PATH`) |
 | `MDP_DBT_DIR` | `transforms/market_data_dbt` | dbt project directory |
@@ -248,6 +258,50 @@ end-to-end integration test replays the pipeline and asserts
 `fct_daily_ohlcv` stays at the same row count with no duplicate
 `(symbol_key, date_key)` pairs.
 
+### Historical Backfill
+
+Backfill an arbitrary inclusive date range without duplicating ingestion logic.
+The runner walks the range in fixed-size chunks (one calendar day by default) and
+calls the **same** `ingest_symbol` function as the live/incremental path:
+fetch -> Pandera validation -> `(symbol, Date)` partition upsert. The orchestrated
+form then builds the **same** dbt models, using their full-refresh branch because
+backfilled dates may be older than the incremental watermark.
+
+```bash
+# Full pipeline: backfill bronze Parquet, then rebuild the star schema.
+make backfill START=2024-01-01 END=2024-03-31
+make backfill START=2024-01-01 END=2024-03-31 CHUNK_DAYS=7 SYMBOLS=AAPL,MSFT
+
+# Bronze only (no dbt), useful for a fast fetch/repair run.
+uv run python -m ingestion.backfill --start 2024-01-01 --end 2024-03-31 \
+  --chunk-days 7 --symbols AAPL,MSFT --summary-path run/backfill-summary.json
+```
+
+**Resumability.** After every successful chunk the runner checkpoints the
+completed chunks to `run/backfill/<fingerprint>.json` (configurable). The
+fingerprint covers start, end, chunk size, and symbols, so unrelated requests
+never share a ledger. Re-run the identical command after an interruption or a
+failed chunk and completed chunks are skipped, while failed/unfinished chunks are
+retried. `--no-resume` (or `MDP_BACKFILL_RESUME=0`) forces a full re-fetch.
+
+**Idempotency.** Every chunk writes through the existing latest-`ingestion_ts`
+upsert, so replaying a chunk updates rows in place instead of appending. A
+resumed replay is a strict no-op (bronze files are not rewritten); a forced replay
+produces the same logical rows and the same `(symbol, Date)` grain.
+
+**Progress and summary.** Each chunk logs `Backfill progress i/N start..end:
+complete|skipped|FAILED` with row and symbol counts. At the end the runner logs a
+summary line and returns a `BackfillSummary`; the orchestrated path also writes
+`run/<run_id>/backfill_summary.json` with per-chunk statuses, rows written,
+skipped/failed counts, duration, and the request fingerprint.
+
+Failed chunks are retried on the next run. Set `--strict` (or
+`MDP_INGEST_STRICT=1`) to stop at the first failed chunk instead of continuing.
+
+`tests/test_backfill.py` covers full range runs, idempotent replay, partial
+failure followed by resume (including strict mode), chunk sizing, ledger scoping,
+and parity between the backfill and live ingestion write paths.
+
 ### Data Source Modes
 
 The dbt macro defaults to `seed` so `make check` and CI stay deterministic and
@@ -294,5 +348,5 @@ Key dbt tests enforced on every build:
 
 ## Status
 
-- **Implemented**: Bronze Parquet ingestion (`ingestion/`), watermark-driven incremental dbt models with full-refresh support, a reusable DuckDB incremental loader (`ingestion/incremental.py`), DuckDB dbt star schema (`transforms/market_data_dbt/`), orchestrator with explicit DAG + structured logging (`orchestration/`), unit, dbt, and end-to-end integration tests (`tests/integration/`), and GitHub Actions CI (`.github/workflows/ci.yml`).
+- **Implemented**: Bronze Parquet ingestion (`ingestion/`), chunked/resumable historical backfill (`ingestion/backfill.py`), watermark-driven incremental dbt models with full-refresh support, a reusable DuckDB incremental loader (`ingestion/incremental.py`), DuckDB dbt star schema (`transforms/market_data_dbt/`), orchestrator with explicit DAG + structured logging (`orchestration/`), unit, dbt, and end-to-end integration tests (`tests/integration/`), and GitHub Actions CI (`.github/workflows/ci.yml`).
 - **Scaffolded**: `infra/` and `docs/` (currently placeholder directories).
