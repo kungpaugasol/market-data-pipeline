@@ -22,10 +22,10 @@ select
     stg.adj_close,
     stg.volume,
     stg.volume * stg.close as dollar_volume,
-    stg.close / lag(stg.close) over (
+    stg.close / nullif(lag(stg.close) over (
         partition by stg.symbol
         order by stg.trade_date
-    ) - 1 as daily_return,
+    ), 0) - 1 as daily_return,
     stg.ingestion_ts,
     stg.run_id
 from stg

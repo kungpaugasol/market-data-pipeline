@@ -12,7 +12,7 @@ select
   source,
   run_id,
   ingestion_ts
-from read_parquet('{{ var("bronze_glob", "data/bronze/daily_ohlcv/*/*/*.parquet") }}')
+from read_parquet('{{ var("bronze_glob", "../../data/bronze/daily_ohlcv/*/*/*.parquet") }}')
 {%- else -%}
 select * from {{ ref('raw_daily_ohlcv') }}
 {%- endif -%}
