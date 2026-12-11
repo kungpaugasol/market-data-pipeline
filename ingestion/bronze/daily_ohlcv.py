@@ -4,12 +4,12 @@ import uuid
 
 import pandas as pd
 import yfinance as yf
+
 from ingestion.bronze.schemas import daily_ohlcv_schema
+from ingestion.common.config import BRONZE_ROOT, SLACK_WEBHOOK_URL
 from ingestion.common.logging_config import configure_logging
 from ingestion.common.notifications import notify_slack
 from ingestion.common.retry import fetch_with_backoff
-
-from ingestion.common.config import BRONZE_ROOT, SLACK_WEBHOOK_URL
 from ingestion.universe.loader import get_active_universe
 
 logger = logging.getLogger(__name__)
