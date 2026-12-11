@@ -6,6 +6,8 @@ launched from any working directory. No paths or credentials are hardcoded:
 ``MDP_RAW_SOURCE``   seed | parquet   (default: parquet)
 ``MDP_SKIP_INGEST``  1 | 0            (default: 0; reuse existing bronze data)
 ``MDP_INGEST_STRICT``1 | 0            (default: 0; fail-closed on partial ingest)
+``MDP_FULL_REFRESH`` 1 | 0            (default: 0; rebuild incremental models from scratch)
+``MDP_INCREMENTAL_LOOKBACK_DAYS`` int (default: 7; late-arrival re-read window)
 ``MDP_SYMBOLS``      comma-separated symbol override
 ``MDP_TARGET_DATE``  yyyy-mm-dd ingestion target (default: all days returned)
 ``MDP_BRONZE_ROOT``  bronze parquet root (default: repo ``data/bronze``)
@@ -81,6 +83,8 @@ class Settings:
     symbols: tuple[str, ...] | None
     skip_ingest: bool
     ingest_strict: bool
+    full_refresh: bool
+    incremental_lookback_days: int
     dbt_command: tuple[str, ...]
     log_format: str
 
@@ -100,7 +104,10 @@ class Settings:
 
     def dbt_vars(self) -> dict[str, str]:
         """dbt ``--vars`` payload derived from the resolved source mode."""
-        vars_: dict[str, str] = {"raw_source": self.raw_source}
+        vars_: dict[str, str] = {
+            "raw_source": self.raw_source,
+            "incremental_lookback_days": str(self.incremental_lookback_days),
+        }
         if self.raw_source == "parquet":
             glob = self.bronze_root / "daily_ohlcv" / "*" / "*" / "*.parquet"
             vars_["bronze_glob"] = str(glob)
@@ -119,6 +126,8 @@ class Settings:
             "symbols": list(self.symbols) if self.symbols else None,
             "skip_ingest": self.skip_ingest,
             "ingest_strict": self.ingest_strict,
+            "full_refresh": self.full_refresh,
+            "incremental_lookback_days": self.incremental_lookback_days,
             "run_id": self.run_id,
             "log_format": self.log_format,
         }
@@ -134,6 +143,8 @@ def load_settings(
     symbols: str | None = None,
     target_date: str | None = None,
     skip_ingest: bool | None = None,
+    full_refresh: bool | None = None,
+    incremental_lookback_days: int | None = None,
     run_id: str | None = None,
     log_format: str | None = None,
 ) -> Settings:
@@ -164,6 +175,20 @@ def load_settings(
     dbt_command = tuple(shlex.split(_env("MDP_DBT_CMD") or "uv run dbt"))
     resolved_run_id = run_id or _env("MDP_RUN_ID") or _default_run_id()
 
+    raw_lookback = (
+        incremental_lookback_days
+        if incremental_lookback_days is not None
+        else _env("MDP_INCREMENTAL_LOOKBACK_DAYS") or "7"
+    )
+    try:
+        resolved_lookback = int(raw_lookback)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(
+            f"MDP_INCREMENTAL_LOOKBACK_DAYS must be an integer, got {raw_lookback!r}"
+        ) from exc
+    if resolved_lookback < 0:
+        raise ConfigError("MDP_INCREMENTAL_LOOKBACK_DAYS must be >= 0")
+
     return Settings(
         repo_root=REPO_ROOT,
         dbt_dir=dbt_dir,
@@ -177,6 +202,10 @@ def load_settings(
         symbols=_parse_symbols(symbols) or _parse_symbols(_env("MDP_SYMBOLS")),
         skip_ingest=skip_ingest if skip_ingest is not None else _env_bool("MDP_SKIP_INGEST", False),
         ingest_strict=_env_bool("MDP_INGEST_STRICT", False),
+        full_refresh=(
+            full_refresh if full_refresh is not None else _env_bool("MDP_FULL_REFRESH", False)
+        ),
+        incremental_lookback_days=resolved_lookback,
         dbt_command=dbt_command,
         log_format=resolved_log_format,
     )

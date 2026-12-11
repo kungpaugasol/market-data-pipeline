@@ -1,7 +1,7 @@
 # plan.md — dbt star schema (Lean MVP, DuckDB)
 
 ## Objective
-Ship a green `make check` + real dbt star schema (staging → dim_date → dim_symbol → fct_daily_ohlcv) on DuckDB, reading Parquet locally and a committed seed in CI. No SCD2, no incremental in this iteration.
+Ship a green `make check` + real dbt star schema (staging → dim_date → dim_symbol → fct_daily_ohlcv) on DuckDB, reading Parquet locally and a committed seed in CI. SCD2 is out of scope; watermark-driven incremental processing is layered on top in the incremental extension below.
 
 ## Execution contract (token-optimized)
 - `plan.md` is the only shared context. Workers get **one task card**, never the full plan or repo.
@@ -57,6 +57,14 @@ Dependencies: P1→P2; P3,P4 after P2; P5 after P4; P8 before P11; P9 before P11
 
 ## Bootstrap note
 `agent-pre-dispatch` cannot gate P1/P2 (no `make check` yet). Run P1→P2 solo; from P3 onward every wave is gated by `make check`.
+
+## Incremental extension
+
+| ID | Purpose | Owned files | Verify |
+|----|---------|-------------|--------|
+| I1 | Watermark loader module (full-refresh/incremental, merge/append, persistent state) | `ingestion/incremental.py`, `tests/test_incremental.py` | `uv run pytest tests/test_incremental.py` |
+| I2 | Incremental fact model + lookback + full-refresh config | `transforms/market_data_dbt/models/marts/fct_daily_ohlcv.sql`, `dbt_project.yml`, `orchestration/{config,tasks,__main__}.py`, `Makefile` | `make check` |
+| I3 | Late-arrival integration proof + README per-model strategy docs | `tests/integration/*`, `README.md`, `transforms/market_data_dbt/README.md` | `make test-integration` |
 
 ## Risks
 - P1 must resolve `dbt-duckdb` + pandas pins on 3.12; verify before any model work.

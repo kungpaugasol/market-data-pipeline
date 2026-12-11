@@ -13,6 +13,11 @@ clean-targets:
   - "target"
   - "dbt_packages"
 
+vars:
+  # Re-read this many days of history on incremental runs so late-arriving
+  # records can still be merged into the fact table.
+  incremental_lookback_days: 7
+
 models:
   market_data_dbt:
     staging:

@@ -136,3 +136,52 @@ def test_mid_pipeline_failure_stops_before_summarize(harness):
     )
     output = f"{failure.get('stdout', '')}{failure.get('stderr', '')}".lower()
     assert "not_null" in output or "fail" in output
+
+
+def test_incremental_rerun_upserts_late_arrivals_without_duplicates(harness):
+    harness.seed_fixture("bronze_happy.csv")
+    assert harness.run() == 0
+    assert harness.query("select count(*) from fct_daily_ohlcv") == [(6,)]
+    assert str(harness.query("select max(trade_date) from fct_daily_ohlcv")[0][0]) == "2024-01-04"
+
+    # Second run re-reads the lookback window and applies records that arrived
+    # out of order: a brand-new earlier day plus a corrected existing day.
+    harness.seed_fixture("bronze_late_arrival.csv")
+    assert harness.run() == 0
+
+    summary = harness.summary()
+    assert summary["status"] == "succeeded"
+    assert summary["row_counts"]["fct_daily_ohlcv"] == 7
+    assert str(harness.query("select max(trade_date) from fct_daily_ohlcv")[0][0]) == "2024-01-04"
+
+    assert harness.query(
+        "select close from fct_daily_ohlcv where symbol = 'aapl' and trade_date = DATE '2023-12-29'"
+    ) == [(pytest.approx(181.50),)]
+    assert harness.query(
+        "select close from fct_daily_ohlcv where symbol = 'aapl' and trade_date = DATE '2024-01-03'"
+    ) == [(pytest.approx(188.00),)]
+
+    # The corrected day recomputes its return from the prior trading day.
+    daily_return = harness.query(
+        "select daily_return from fct_daily_ohlcv "
+        "where symbol = 'aapl' and trade_date = DATE '2024-01-03'"
+    )
+    assert daily_return[0][0] == pytest.approx(188.00 / 190.00 - 1)
+
+    duplicates = harness.query(
+        "select count(*) from ("
+        "  select symbol_key, date_key, count(*) as n"
+        "  from fct_daily_ohlcv group by 1, 2 having n > 1"
+        ")"
+    )
+    assert duplicates == [(0,)]
+
+    # A third run with unchanged bronze data is a no-op for the fact grain.
+    assert harness.run() == 0
+    assert harness.query("select count(*) from fct_daily_ohlcv") == [(7,)]
+    assert harness.query(
+        "select count(*) from ("
+        "  select symbol_key, date_key, count(*) as n"
+        "  from fct_daily_ohlcv group by 1, 2 having n > 1"
+        ")"
+    ) == [(0,)]

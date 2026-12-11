@@ -3,7 +3,7 @@ SHELL := /bin/bash
 
 DBT_DIR := transforms/market_data_dbt
 
-.PHONY: check fmt fmt-check lint test test-integration dbt-build dbt-seed dbt-clean run run-offline plan
+.PHONY: check fmt fmt-check lint test test-integration dbt-build dbt-build-full dbt-seed dbt-clean run run-offline run-full plan
 
 check: fmt-check lint test dbt-build
 
@@ -26,6 +26,10 @@ test-integration:
 dbt-build:
 	cd $(DBT_DIR) && uv run dbt deps && uv run dbt build --profiles-dir .
 
+# Force every incremental model to rebuild from complete history.
+dbt-build-full:
+	cd $(DBT_DIR) && uv run dbt deps && uv run dbt build --profiles-dir . --full-refresh
+
 dbt-seed:
 	cd $(DBT_DIR) && uv run dbt seed --profiles-dir .
 
@@ -39,6 +43,10 @@ run:
 # Offline, deterministic path (committed seed, no network).
 run-offline:
 	MDP_RAW_SOURCE=seed uv run python -m orchestration
+
+# Rebuild incremental models from scratch instead of applying the watermark.
+run-full:
+	MDP_FULL_REFRESH=1 uv run python -m orchestration
 
 # Print the orchestration DAG without executing.
 plan:

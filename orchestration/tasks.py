@@ -42,9 +42,17 @@ def _exec(ctx: TaskContext, command: list[str], *, cwd: Path | None = None) -> s
     return completed.stdout
 
 
-def _dbt_command(ctx: TaskContext, *args: str, with_vars: bool = True) -> list[str]:
+def _dbt_command(
+    ctx: TaskContext,
+    *args: str,
+    with_vars: bool = True,
+    full_refresh: bool = False,
+) -> list[str]:
     settings = _settings(ctx)
-    command = [*settings.dbt_command, *args, "--profiles-dir", "."]
+    command = [*settings.dbt_command, *args]
+    if full_refresh:
+        command.append("--full-refresh")
+    command.extend(["--profiles-dir", "."])
     if with_vars:
         command.extend(["--vars", json.dumps(settings.dbt_vars())])
     return command
@@ -114,9 +122,17 @@ def task_dbt_seed(ctx: TaskContext) -> TaskResult:
 
 
 def task_dbt_run(ctx: TaskContext) -> TaskResult:
-    """(Re)build staging views and mart tables from the configured source."""
-    _exec(ctx, _dbt_command(ctx, "run"), cwd=_settings(ctx).dbt_dir)
-    return TaskResult.succeeded("dbt run complete")
+    """Build staging views and apply the incremental / full-refresh mart path."""
+    settings = _settings(ctx)
+    _exec(
+        ctx,
+        _dbt_command(ctx, "run", full_refresh=settings.full_refresh),
+        cwd=settings.dbt_dir,
+    )
+    mode = "full-refresh" if settings.full_refresh else "incremental"
+    return TaskResult.succeeded(
+        f"dbt run complete ({mode}, lookback_days={settings.incremental_lookback_days})"
+    )
 
 
 def task_dbt_test(ctx: TaskContext) -> TaskResult:

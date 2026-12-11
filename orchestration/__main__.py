@@ -27,6 +27,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="reuse existing bronze Parquet instead of fetching upstream",
     )
+    parser.add_argument(
+        "--full-refresh",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="rebuild incremental models from scratch instead of applying the watermark window",
+    )
+    parser.add_argument(
+        "--incremental-lookback-days",
+        type=int,
+        default=None,
+        help="days of history to re-read for late-arriving records (default: 7)",
+    )
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--log-format", choices=("json", "text"), default=None)
     return parser.parse_args(argv)
@@ -46,6 +58,8 @@ def main(argv: list[str] | None = None) -> int:
             symbols=args.symbols,
             target_date=args.target_date,
             skip_ingest=args.skip_ingest,
+            full_refresh=args.full_refresh,
+            incremental_lookback_days=args.incremental_lookback_days,
             run_id=args.run_id,
             log_format=args.log_format,
         )

@@ -40,6 +40,7 @@ orchestration summarize      (DuckDB row-count metrics + run ledger)
 ingestion/
   bronze/daily_ohlcv.py        Daily OHLCV fetch, Pandera validation, partitioned Parquet write
   bronze/schemas.py            Pandera schema for bronze daily OHLCV
+  incremental.py               Watermark-driven DuckDB merge/append loader + state store
   common/                      Env config, logging, retry, notifications
   universe/                    Active symbol universe CSV and loader
 transforms/
@@ -92,7 +93,7 @@ validate ──┬──▶ dbt_deps ──┐
 | `dbt_deps` | `validate` | Installs dbt packages | Re-runnable |
 | `ingest` | `validate` | Fetches/upserts bronze Parquet; skipped when `raw_source=seed` | Upsert per `(symbol, date)`, latest `ingestion_ts` wins |
 | `dbt_seed` | `dbt_deps`, `ingest` | Loads all seeds, or only the `symbols` reference seed when `raw_source=parquet` | `dbt seed` truncates and reloads |
-| `dbt_run` | `dbt_seed` | Builds staging views + mart tables via `--vars` | dbt rebuilds relations deterministically |
+| `dbt_run` | `dbt_seed` | Builds staging views and applies the incremental / full-refresh mart path | Idempotent merge on model keys; `--full-refresh` rebuilds history |
 | `dbt_test` | `dbt_run` | Runs all dbt data tests | Pure assertions |
 | `summarize` | `dbt_test` | Reads DuckDB row counts, writes metrics | Read-only |
 
@@ -110,6 +111,8 @@ CLI flags (`--raw-source`, `--symbols`, `--date`, `--skip-ingest`, `--run-id`,
 | `MDP_RAW_SOURCE` | `parquet` | `parquet` = live ingest + read bronze; `seed` = offline synthetic seed |
 | `MDP_SKIP_INGEST` | `0` | Reuse existing bronze Parquet instead of fetching upstream |
 | `MDP_INGEST_STRICT` | `0` | Fail the ingest task if any symbol fails (0 symbols succeeding always fails) |
+| `MDP_FULL_REFRESH` | `0` | Rebuild incremental models from complete history instead of the watermark window |
+| `MDP_INCREMENTAL_LOOKBACK_DAYS` | `7` | Days of history re-read on incremental runs for late-arriving records |
 | `MDP_SYMBOLS` | universe CSV | Comma-separated symbol override, e.g. `AAPL,MSFT` |
 | `MDP_TARGET_DATE` | all returned | Keep only rows for a specific `YYYY-MM-DD` |
 | `MDP_BRONZE_ROOT` | `data/bronze` | Bronze Parquet root (also honors `BRONZE_ROOT`) |
@@ -191,12 +194,59 @@ uv run dbt build --profiles-dir .
 
 The dbt project (`transforms/market_data_dbt`) builds a star schema on DuckDB (`staging` as views, `marts` as tables):
 
-| Model | Materialization | Grain | Description |
-| --- | --- | --- | --- |
-| `stg_daily_ohlcv` | view | `(symbol, trade_date)` | Typed, lowercased, and deduplicated raw OHLCV (latest `ingestion_ts` wins) |
-| `dim_date` | table | `date_key` | One row per calendar day (`2020-01-01` through `2030-12-31`) |
-| `dim_symbol` | table | `symbol_key` | One row per symbol with surrogate `symbol_key` and metadata from `symbols` seed |
-| `fct_daily_ohlcv` | table | `(symbol_key, date_key)` | Daily OHLCV fact joined to dims with derived `dollar_volume` and `daily_return` |
+| Model | Materialization | Grain | Merge / append strategy | Description |
+| --- | --- | --- | --- | --- |
+| `stg_daily_ohlcv` | view | `(symbol, trade_date)` | None (dedup, latest `ingestion_ts` wins) | Typed, lowercased, and deduplicated raw OHLCV |
+| `dim_date` | table | `date_key` | Full rebuild (deterministic calendar) | One row per calendar day (`2020-01-01` through `2030-12-31`) |
+| `dim_symbol` | table | `symbol_key` | Full rebuild (small reference, stable keys) | One row per symbol with surrogate `symbol_key` and metadata from `symbols` seed |
+| `fct_daily_ohlcv` | incremental | `(symbol_key, date_key)` | **Merge/upsert** on `(symbol_key, date_key)`, watermark `max(trade_date)`, lookback window | Daily OHLCV fact joined to dims with derived `dollar_volume` and `daily_return` |
+
+### Incremental Processing
+
+The fact table is incremental by default. Each run reads the persisted watermark,
+re-reads a lookback window, deduplicates the incoming rows, and **merges** them
+on the model's unique key. Re-running the same source batch is a no-op at the
+grain: existing keys are updated in place and missing keys are inserted, so row
+counts never grow from replays.
+
+**Modes.** Incremental is the default. A full refresh rebuilds the model from
+complete history and ignores the watermark:
+
+```bash
+make dbt-build-full                       # dbt build --full-refresh
+make run-full                             # orchestrator with MDP_FULL_REFRESH=1
+cd transforms/market_data_dbt && uv run dbt build --profiles-dir . --full-refresh
+```
+
+You can also pass `--full-refresh` to `python -m orchestration`.
+
+**Watermark and state.** `fct_daily_ohlcv` stores its watermark as
+`max(trade_date)` in the materialized target table. Because the target table is
+durable, the watermark survives process restarts with no extra state file; the
+next incremental run reads it and filters to
+`trade_date >= watermark - incremental_lookback_days`. The generic Python loader
+in `ingestion/incremental.py` additionally persists explicit per-model state in
+the DuckDB `_incremental_watermarks` table (watermark, type, row count, strategy,
+mode, timestamp) and supports both `merge` (upsert) and idempotent `append`
+(insert-new-keys-only) strategies.
+
+**Late-arriving and out-of-order records.** Staging deduplicates every
+`(symbol, trade_date)` by the latest `ingestion_ts`, so out-of-order rows within
+a batch cannot create duplicates. The configurable lookback
+(`--vars '{incremental_lookback_days: N}'` or
+`MDP_INCREMENTAL_LOOKBACK_DAYS`) re-reads the last N days so records that arrive
+after the watermark has advanced are still merged. The watermark never moves
+backwards; widen the lookback to cover your late-arrival SLA. Records older than
+the lookback window are intentionally skipped by incremental runs (a full refresh
+picks them up). Incremental runs merge/upsert but do not delete rows that were
+removed upstream; use a full refresh when the source deletes history.
+
+**Idempotency proof.** `tests/test_incremental.py` replays the same batch,
+out-of-order batches, and late arrivals against a throwaway DuckDB database and
+asserts stable row counts, correct upserts, and persistent watermarks. The
+end-to-end integration test replays the pipeline and asserts
+`fct_daily_ohlcv` stays at the same row count with no duplicate
+`(symbol_key, date_key)` pairs.
 
 ### Data Source Modes
 
@@ -244,5 +294,5 @@ Key dbt tests enforced on every build:
 
 ## Status
 
-- **Implemented**: Bronze Parquet ingestion (`ingestion/`), DuckDB dbt star schema (`transforms/market_data_dbt/`), orchestrator with explicit DAG + structured logging (`orchestration/`), unit, dbt, and end-to-end integration tests (`tests/integration/`), and GitHub Actions CI (`.github/workflows/ci.yml`).
+- **Implemented**: Bronze Parquet ingestion (`ingestion/`), watermark-driven incremental dbt models with full-refresh support, a reusable DuckDB incremental loader (`ingestion/incremental.py`), DuckDB dbt star schema (`transforms/market_data_dbt/`), orchestrator with explicit DAG + structured logging (`orchestration/`), unit, dbt, and end-to-end integration tests (`tests/integration/`), and GitHub Actions CI (`.github/workflows/ci.yml`).
 - **Scaffolded**: `infra/` and `docs/` (currently placeholder directories).

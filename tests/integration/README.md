@@ -42,6 +42,7 @@ in the repository.
 | Empty input | zero-row Parquet with full schema | `1` | `summary.json` failed; no `row_counts`; summarize error mentions empty fact table | `dbt_run` and `dbt_test` succeed, `summarize` fails; `fct_daily_ohlcv` exists with 0 rows |
 | Malformed input | `fixtures/bronze_missing_close.csv` (missing `Close`) | `1` | `summary.json` failed at `dbt_run`; no `dbt_test`/`summarize` records or task files | real dbt binder error captured in the `task_end` JSONL event |
 | Mid-pipeline failure | `fixtures/bronze_null_close.csv` (null `Close`) | `1` | `summary.json` failed at `dbt_test`; `summarize` never runs | `dbt_run` built 2 fact rows; the test gate rejects 1 null close before metrics |
+| Incremental re-run | `fixtures/bronze_happy.csv` then `fixtures/bronze_late_arrival.csv` | `0` | fact row count `6 -> 7`, no duplicate `(symbol_key, date_key)` pairs, watermark still `2024-01-04` | late earlier day inserted, corrected existing day upserted, `daily_return` recomputed; a third run leaves the grain at 7 |
 
 ## Coverage note
 
@@ -50,8 +51,10 @@ tests is the integration contract rather than branch coverage:
 
 - **Covered**: the `parquet` source mode from Parquet contract to dbt models to
   DuckDB marts, the orchestrator DAG/fail-fast behavior, per-task run-ledger
-  artifacts, structured event logs, staging deduplication, and the fact-table
-  health gate in `summarize`.
+  artifacts, structured event logs, staging deduplication, incremental
+  re-run/upsert idempotency with late-arriving records, and the fact-table health
+  gate in `summarize`. The loader-level watermark, dedup, and full-refresh
+  semantics are additionally covered by `tests/test_incremental.py`.
 - **Not covered here**: live `yfinance` network ingestion. It is non-deterministic
   and is deliberately left to the manual `make run` path. The fixture Parquet
   files mirror the exact bronze contract (`Date`, OHLCV, `Adj Close`,
