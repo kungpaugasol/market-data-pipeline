@@ -30,6 +30,7 @@ dbt_packages/
 
 # Orchestration run artifacts
 run/
+.worktrees/
 
 # Tooling caches
 .pytest_cache/
