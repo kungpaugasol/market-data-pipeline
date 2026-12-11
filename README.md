@@ -85,6 +85,38 @@ uv run dbt test
 
 The CI profile (`ci/profiles.yml`) points dbt at Postgres using `DBT_USER`, `DBT_PASSWORD`, and `DBT_PROFILES_DIR`.
 
+## dbt project
+
+The dbt project lives in [`transforms/market_data_dbt`](transforms/market_data_dbt) and is configured by [`dbt_project.yml`](transforms/market_data_dbt/dbt_project.yml) (profile `market_data_dbt`, `model-paths: ["models"]`). The models below are the dbt **starter** models; the star schema in "Trade-offs & Failure Modes" is the target design, not yet built.
+
+### Models
+
+| Model | Materialization | Purpose |
+| --- | --- | --- |
+| `my_first_dbt_model` | table | Starter demo; selects an `id` column including a deliberate `null` |
+| `my_second_dbt_model` | view | Selects from the first via `ref()` where `id = 1` |
+
+`dbt_project.yml` defaults everything under `models/example/` to `view`; `my_first_dbt_model.sql` overrides itself to `table`.
+
+```sql
+-- Use the `ref` function to select from other models
+
+select *
+from {{ ref('my_first_dbt_model') }}
+where id = 1
+```
+
+### Tests
+
+| Test | Applied to | Failure mode it guards |
+| --- | --- | --- |
+| `unique` | `id` on both models | Duplicate keys → fact fan-out and double counting downstream |
+| `not_null` | `id` on both models | Missing key → silent row drops and broken joins |
+
+Caveat: `my_first_dbt_model` emits a `null` id without filtering it, so its `not_null` test is expected to fail until the starter is replaced.
+
+`macros/`, `tests/`, `seeds/`, `snapshots/`, and `analyses/` are empty placeholders for now.
+
 ## Configuration
 
 Configuration is read from the environment (optionally via `.env`):
