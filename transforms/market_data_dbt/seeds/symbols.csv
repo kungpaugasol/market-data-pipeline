@@ -1,0 +1,5 @@
+symbol,name,sector,exchange,active
+AAPL,Apple Inc.,Technology,NASDAQ,True
+MSFT,Microsoft Corporation,Technology,NASDAQ,True
+NVDA,NVIDIA Corporation,Technology,NASDAQ,True
+AMZN,Amazon.com Inc.,Technology,NASDAQ,True

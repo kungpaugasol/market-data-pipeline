@@ -1,0 +1,14 @@
+version: 2
+
+models:
+  - name: dim_symbol
+    description: "Symbol dimension table with surrogate key and reference metadata."
+    columns:
+      - name: symbol_key
+        data_tests:
+          - unique
+          - not_null
+      - name: symbol
+        data_tests:
+          - unique
+          - not_null
